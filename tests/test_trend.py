@@ -7,6 +7,8 @@ leaks backwards one bar in a thousand would slip past a spot check.
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -327,8 +329,10 @@ def test_ichimoku_docstring_warns_that_chikou_is_look_ahead() -> None:
     """ICS row t holds close[t + displacement], so it shares a frame with
     causal columns while being unusable as a bar-t signal; the docstring must
     say so explicitly, the way support_resistance's does for its pivots."""
-    doc = zeonta.ichimoku.__doc__ or ""
-    assert "Warning\n    -------" in doc
+    # cleandoc: Python 3.13+ already strips docstring indentation at compile
+    # time, 3.12 doesn't, so compare the normalised form.
+    doc = inspect.cleandoc(zeonta.ichimoku.__doc__ or "")
+    assert "Warning\n-------" in doc
     assert "look-ahead" in doc
     assert "close[t + displacement]" in doc
 

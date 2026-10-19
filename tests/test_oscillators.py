@@ -528,8 +528,11 @@ def test_kst_matches_the_hand_computed_weighted_roc_sum() -> None:
     result = zeonta.kst(
         close, roc1=2, roc2=3, roc3=4, roc4=5, sma1=2, sma2=2, sma3=2, sma4=2, signal=2
     )
-    np.testing.assert_allclose(result["KST_2_3_4_5"].iloc[-1], 208.35915492957747)
-    np.testing.assert_allclose(result["KSTs_2_3_4_5"].iloc[-1], 214.10094965379668)
+    # Non-default sma1..sma4/signal are appended to the name (see the
+    # name-collision test below).
+    suffix = "2_3_4_5_sma1=2_sma2=2_sma3=2_sma4=2_signal=2"
+    np.testing.assert_allclose(result[f"KST_{suffix}"].iloc[-1], 208.35915492957747)
+    np.testing.assert_allclose(result[f"KSTs_{suffix}"].iloc[-1], 214.10094965379668)
 
 
 def test_kst_is_zero_on_a_flat_series() -> None:
@@ -675,7 +678,45 @@ def test_qqe_rejects_non_positive_factor() -> None:
 def test_connors_rsi_matches_an_independent_reimplementation() -> None:
     close = [10.0, 10.5, 11.0, 10.8, 11.2, 11.5, 11.3, 11.6, 11.9, 11.7]
     result = zeonta.connors_rsi(close, rsi_length=3, streak_length=2, rank_length=5)
-    np.testing.assert_allclose(result.iloc[-1], 43.606594399277306)
+    np.testing.assert_allclose(result.iloc[-1], 36.93992773261064)
+
+
+def test_connors_rsi_percent_rank_counts_only_strictly_smaller_previous_returns() -> None:
+    """TA-Lib CRSI / Connors' definition: rank today's 1-bar return against
+    the *previous* rank_length returns only, counting strictly-smaller ones.
+
+    Last bar's return is -1.6807%; the previous five are 3.7037, 2.6786,
+    -1.7391, 2.6549, 2.5862 -> only -1.7391 is smaller -> rank 1/5 = 20.
+    (Including the current bar with <= would give 2/5 = 40.) RSI(3) of the
+    close is 65.8198 and RSI(2) of the streak (-1 after a +2 run) is 25.0,
+    so CRSI = (65.8198 + 25 + 20) / 3.
+    """
+    close = [10.0, 10.5, 11.0, 10.8, 11.2, 11.5, 11.3, 11.6, 11.9, 11.7]
+    result = zeonta.connors_rsi(close, rsi_length=3, streak_length=2, rank_length=5)
+    rsi_close = zeonta.rsi(close, length=3).iloc[-1]
+    np.testing.assert_allclose(rsi_close, 65.81978319783192)
+    np.testing.assert_allclose(result.iloc[-1], (rsi_close + 25.0 + 20.0) / 3.0)
+
+
+def test_connors_rsi_first_value_needs_rank_length_previous_returns() -> None:
+    """Returns start at bar 1, and the rank needs rank_length of them *before*
+    the current one, so the first value lands on bar rank_length + 1."""
+    rng = np.random.default_rng(5)
+    close = 100.0 + np.cumsum(rng.normal(size=40))
+    result = zeonta.connors_rsi(close, rank_length=10)
+    assert result.iloc[:11].isna().all()
+    assert result.iloc[11:].notna().all()
+
+
+def test_connors_rsi_percent_rank_is_nan_while_a_gap_is_in_the_window() -> None:
+    rng = np.random.default_rng(6)
+    close = (100.0 + np.cumsum(rng.normal(size=60))).tolist()
+    close[30] = float("nan")
+    result = zeonta.connors_rsi(close, rank_length=5)
+    # A NaN close poisons the returns at bars 30 and 31; bar 31's return is
+    # back in the previous-5 window up to bar 36, so 30..36 stay NaN.
+    assert result.iloc[30:37].isna().all()
+    assert result.iloc[37:].notna().all()
 
 
 def test_connors_rsi_stays_within_bounds(ohlcv: pd.DataFrame) -> None:
@@ -690,7 +731,9 @@ def test_connors_rsi_streak_resets_on_an_unchanged_close() -> None:
     streak array directly."""
     close = [10.0, 11.0, 12.0, 12.0, 13.0]
     result = zeonta.connors_rsi(close, rsi_length=2, streak_length=2, rank_length=2)
-    assert result.iloc[2:].notna().all()
+    # The percent rank needs rank_length returns before the current one, so
+    # the first value is bar rank_length + 1 = 3.
+    assert result.iloc[3:].notna().all()
 
 
 def test_connors_rsi_rejects_non_positive_rsi_length() -> None:
@@ -888,3 +931,152 @@ def test_reflex_trendflex_is_nan_while_the_very_first_bar_is_still_missing() -> 
     result = zeonta.reflex_trendflex(close, length=20)
     assert result.iloc[20].isna().all()
     assert result.iloc[21].notna().all()
+
+
+@pytest.mark.parametrize("size", [1, 2, 3])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_even_better_sinewave_output_length_matches_a_tiny_input(
+    size: int, as_series: bool
+) -> None:
+    """The two lagged copies of the filtered line used to be built by
+    concatenating a NaN prefix onto filt[:-k], which is two elements long
+    (not one) for a 1-bar input — the output must always be input-length."""
+    values = [100.0 + i for i in range(size)]
+    close = (
+        pd.Series(values, index=pd.date_range("2024-01-01", periods=size)) if as_series else values
+    )
+    result = zeonta.even_better_sinewave(close)
+    assert len(result) == size
+    if as_series:
+        assert isinstance(close, pd.Series)
+        assert result.index.equals(close.index)
+
+
+def _noisy_with_gaps(size: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    values = 100.0 + np.cumsum(rng.normal(size=size))
+    values[[40, 41, 120, 300]] = np.nan
+    return values
+
+
+def test_center_of_gravity_matches_a_per_window_loop_including_gaps() -> None:
+    """The vectorised form must reproduce the plain per-window formula,
+    NaN for any window touching a gap, to rounding error."""
+    high = _noisy_with_gaps(400, 11) + 0.5
+    low = high - 1.0
+    length = 10
+    price = (high + low) / 2.0
+    weights = np.arange(1, length + 1, dtype="float64")
+    expected = np.full(price.shape[0], np.nan)
+    for i in range(length - 1, price.shape[0]):
+        window = price[i - length + 1 : i + 1][::-1]
+        if np.all(np.isfinite(window)):
+            expected[i] = -np.dot(weights, window) / window.sum()
+    result = zeonta.center_of_gravity(high, low, length=length)[f"CG_{length}"].to_numpy()
+    np.testing.assert_allclose(result, expected, rtol=0.0, atol=1e-12, equal_nan=True)
+    # gaps at bars 40-41: every window ending on bars 40..50 touches one
+    assert np.isnan(result[40:51]).all() and np.isfinite(result[51])
+
+
+def test_center_of_gravity_is_nan_on_a_zero_sum_window() -> None:
+    result = zeonta.center_of_gravity([1.0, -1.0, 1.0], [1.0, -1.0, -1.0], length=2)
+    # window (bar 0, bar 1) midpoints 1 and -1 sum to zero -> undefined
+    assert np.isnan(result.iloc[1, 0])
+    np.testing.assert_allclose(result.iloc[2, 0], -(1 * 0.0 + 2 * -1.0) / -1.0)
+
+
+def test_reflex_trendflex_sums_match_a_per_window_loop_including_gaps() -> None:
+    close = _noisy_with_gaps(400, 12)
+    length = 20
+    result = zeonta.reflex_trendflex(close, length=length)
+    # Re-derive the outputs from the documented per-window formula.
+    filt = zeonta.super_smoother(close, length=10).to_numpy()
+    sums = {"REFLEX": np.full(close.shape[0], np.nan), "TRENDFLEX": np.full(close.shape[0], np.nan)}
+    for i in range(length, close.shape[0]):
+        window = filt[i - length : i + 1]
+        if not np.all(np.isfinite(window)):
+            continue
+        slope = (window[0] - window[-1]) / length
+        counts = np.arange(1, length + 1)
+        lagged = window[-1 - counts]
+        sums["REFLEX"][i] = np.mean(window[-1] + counts * slope - lagged)
+        sums["TRENDFLEX"][i] = np.mean(window[-1] - lagged)
+    for key, values in sums.items():
+        expected = np.full(close.shape[0], np.nan)
+        ms = 0.0
+        for i, value in enumerate(values):
+            if np.isfinite(value):
+                ms = 0.04 * value * value + 0.96 * ms
+                expected[i] = value / np.sqrt(ms) if ms != 0.0 else 0.0
+        np.testing.assert_allclose(
+            result[f"{key}_{length}"].to_numpy(), expected, rtol=0.0, atol=1e-12, equal_nan=True
+        )
+
+
+def _assert_distinct_names(
+    default: pd.DataFrame | pd.Series, *others: pd.DataFrame | pd.Series
+) -> None:
+    frames = [
+        item.to_frame() if isinstance(item, pd.Series) else item for item in (default, *others)
+    ]
+    assert pd.concat(frames, axis=1).columns.is_unique
+
+
+def test_cci_constant_is_in_the_name_only_when_not_the_default() -> None:
+    high, low, close = [12.0, 13.0, 11.0, 14.0], [10.0, 11.0, 9.0, 12.0], [11.0, 12.5, 10.0, 13.5]
+    default = zeonta.cci(high, low, close, length=3)
+    assert default.name == "CCI_3"
+    assert zeonta.cci(high, low, close, length=3, constant=0.015).name == "CCI_3"
+    other = zeonta.cci(high, low, close, length=3, constant=0.02)
+    assert other.name == "CCI_3_constant=0.02"
+    _assert_distinct_names(default, other)
+
+
+def test_kst_omitted_parameters_are_in_the_name_only_when_not_the_default() -> None:
+    close = [float(v) for v in range(10, 80)]
+    default = zeonta.kst(close)
+    assert list(default.columns) == ["KST_10_15_20_30", "KSTs_10_15_20_30"]
+    signal12 = zeonta.kst(close, signal=12)
+    assert list(signal12.columns) == ["KST_10_15_20_30_signal=12", "KSTs_10_15_20_30_signal=12"]
+    smoothed = zeonta.kst(close, sma2=12, sma4=20, signal=12)
+    assert list(smoothed.columns) == [
+        "KST_10_15_20_30_sma2=12_sma4=20_signal=12",
+        "KSTs_10_15_20_30_sma2=12_sma4=20_signal=12",
+    ]
+    assert zeonta.role(signal12, "signal").name == "KSTs_10_15_20_30_signal=12"
+    _assert_distinct_names(default, signal12, smoothed)
+
+
+def test_smi_signal_length_is_in_the_name_only_when_not_the_default() -> None:
+    high = [12.0, 13.0, 11.0, 14.0, 15.0, 13.5, 16.0, 14.5, 15.5, 17.0]
+    low = [10.0, 11.0, 9.0, 12.0, 13.0, 11.5, 14.0, 12.5, 13.5, 15.0]
+    close = [11.0, 12.5, 10.0, 13.5, 14.5, 12.5, 15.5, 13.5, 15.0, 16.5]
+    default = zeonta.smi(high, low, close)
+    assert list(default.columns) == ["SMI_10_3_3", "SMIs_10_3_3"]
+    other = zeonta.smi(high, low, close, signal_length=5)
+    assert list(other.columns) == ["SMI_10_3_3_signal_length=5", "SMIs_10_3_3_signal_length=5"]
+    _assert_distinct_names(default, other)
+
+
+def test_cyber_cycle_alpha_is_in_the_name_only_when_not_the_default() -> None:
+    high = [11.0 + (i % 5) for i in range(30)]
+    low = [9.0 + (i % 5) for i in range(30)]
+    default = zeonta.cyber_cycle(high, low)
+    assert list(default.columns) == ["CYBERCYCLE", "CYBERCYCLEt"]
+    assert list(zeonta.cyber_cycle(high, low, alpha=0.07).columns) == list(default.columns)
+    other = zeonta.cyber_cycle(high, low, alpha=0.1)
+    assert list(other.columns) == ["CYBERCYCLE_alpha=0.1", "CYBERCYCLEt_alpha=0.1"]
+    assert zeonta.role(other, "trigger").name == "CYBERCYCLEt_alpha=0.1"
+    _assert_distinct_names(default, other)
+
+
+def test_voss_parameters_are_in_the_name_only_when_not_the_default() -> None:
+    close = [100.0 + (i % 7) for i in range(40)]
+    default = zeonta.voss_predictive_filter(close)
+    assert list(default.columns) == ["VOSSFILT", "VOSS"]
+    other = zeonta.voss_predictive_filter(close, period=30, predict=2)
+    assert list(other.columns) == ["VOSSFILT_period=30_predict=2", "VOSS_period=30_predict=2"]
+    banded = zeonta.voss_predictive_filter(close, bandwidth=0.5)
+    assert list(banded.columns) == ["VOSSFILT_bandwidth=0.5", "VOSS_bandwidth=0.5"]
+    assert zeonta.role(other, "predictor").name == "VOSS_period=30_predict=2"
+    _assert_distinct_names(default, other, banded)

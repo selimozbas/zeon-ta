@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pywt
 
 from .types import ArrayLike, Number
 
@@ -27,8 +28,11 @@ __all__ = [
     "require_aligned_index",
     "require_same_length",
     "resolve_role",
+    "validate_choice",
+    "validate_fast_slow",
     "validate_length",
     "validate_multiplier",
+    "validate_wavelet",
     "wrap_frame",
     "wrap_series",
 ]
@@ -135,7 +139,12 @@ def validate_length(length: int, name: str = "length", minimum: int = 1) -> int:
 
 
 def validate_multiplier(value: Number, name: str = "multiplier", minimum: float = 0.0) -> float:
-    """Validate a real-valued multiplier such as an ATR or std-deviation factor."""
+    """Validate a real-valued multiplier such as an ATR or std-deviation factor.
+
+    The value must be a finite real number strictly greater than *minimum*.
+    Pass ``minimum=-math.inf`` to accept any finite real number, including
+    zero and negatives (e.g. a moment order ``q``).
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name!r} must be a number, got {type(value).__name__}")
     if not np.isfinite(value):
@@ -143,6 +152,55 @@ def validate_multiplier(value: Number, name: str = "multiplier", minimum: float 
     if value <= minimum:
         raise ValueError(f"{name!r} must be > {minimum}, got {value}")
     return float(value)
+
+
+def validate_fast_slow(
+    fast: int,
+    slow: int,
+    fast_name: str = "fast",
+    slow_name: str = "slow",
+    minimum: int = 1,
+) -> tuple[int, int]:
+    """Validate a pair of look-back windows where the first must be the shorter.
+
+    Each is checked with :func:`validate_length` (``>= minimum``), then
+    ``fast < slow`` is enforced. Returns both as plain ``int``.
+    """
+    fast = validate_length(fast, fast_name, minimum)
+    slow = validate_length(slow, slow_name, minimum)
+    if fast >= slow:
+        raise ValueError(
+            f"{fast_name!r} must be smaller than {slow_name!r}, "
+            f"got {fast_name}={fast}, {slow_name}={slow}"
+        )
+    return fast, slow
+
+
+def validate_choice(value: str, name: str, choices: Sequence[str]) -> str:
+    """Validate that *value* is one of *choices* (compared with ``==``).
+
+    The error lists the allowed values as ``'a' or 'b'`` / ``'a', 'b' or 'c'``.
+    """
+    if value not in choices:
+        quoted = [repr(choice) for choice in choices]
+        allowed = quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} or {quoted[-1]}"
+        raise ValueError(f"{name!r} must be {allowed}, got {value!r}")
+    return value
+
+
+def validate_wavelet(wavelet: str, name: str = "wavelet") -> str:
+    """Validate a discrete wavelet name PyWavelets recognises, naming the parameter.
+
+    Checked up front rather than left to PyWavelets, whose own error fires only
+    once a full window is decomposed — so an input shorter than the window
+    would otherwise accept any string silently.
+    """
+    if not isinstance(wavelet, str) or wavelet not in pywt.wavelist(kind="discrete"):
+        raise ValueError(
+            f"{name!r} must be a discrete wavelet name PyWavelets recognises "
+            f"(see pywt.wavelist(kind='discrete')), got {wavelet!r}"
+        )
+    return wavelet
 
 
 def _resolve_index(values: np.ndarray, index: pd.Index | None) -> pd.Index:

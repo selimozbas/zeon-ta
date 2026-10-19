@@ -15,10 +15,10 @@ Two equivalent ways to call anything::
     zeonta.rsi(df['close'], length=14)   # functional
     df.zta.rsi(length=14)                # accessor, same code underneath
 
-Formulas follow standard, widely published technical-analysis definitions. A
-handful of indicators additionally cite the specific external source their
-formula was verified against in a ``References`` section of their own
-docstring.
+Formulas follow standard, widely published technical-analysis definitions. Most
+indicators beyond the classic core additionally cite the specific external
+source their formula was verified against in a ``References`` section of their
+own docstring.
 """
 
 from __future__ import annotations

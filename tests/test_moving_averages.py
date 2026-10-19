@@ -138,7 +138,24 @@ def test_ma_cross_rejects_fast_not_smaller_than_slow() -> None:
 def test_ma_cross_ema_mode_uses_emas() -> None:
     prices = list(np.linspace(1, 50, 60))
     out = zeonta.ma_cross(prices, fast=5, slow=10, mode="ema")
-    np.testing.assert_allclose(out["MAfast_5"], zeonta.ema(prices, 5), equal_nan=True)
+    np.testing.assert_allclose(out["MAfast_5_mode=ema"], zeonta.ema(prices, 5), equal_nan=True)
+
+
+def test_ma_cross_mode_is_in_the_name_only_when_not_the_default() -> None:
+    prices = list(np.linspace(1, 50, 60))
+    default = zeonta.ma_cross(prices, fast=5, slow=10)
+    explicit_sma = zeonta.ma_cross(prices, fast=5, slow=10, mode="sma")
+    ema_mode = zeonta.ma_cross(prices, fast=5, slow=10, mode="ema")
+    assert list(default.columns) == ["MAfast_5", "MAslow_10", "cross_5_10"]
+    assert list(explicit_sma.columns) == list(default.columns)
+    assert list(ema_mode.columns) == [
+        "MAfast_5_mode=ema",
+        "MAslow_10_mode=ema",
+        "cross_5_10_mode=ema",
+    ]
+    combined = pd.concat([default, ema_mode], axis=1)
+    assert combined.columns.is_unique
+    assert zeonta.role(ema_mode, "cross").name == "cross_5_10_mode=ema"
 
 
 def test_ma_cross_rejects_unknown_mode() -> None:
@@ -575,6 +592,24 @@ def test_wavelet_denoise_rejects_non_positive_level() -> None:
         zeonta.wavelet_denoise(list(range(40)), level=0)
 
 
+@pytest.mark.parametrize("bad", [True, 2.0, "14"])
+def test_wavelet_denoise_rejects_a_non_integer_level(bad: object) -> None:
+    """level=True used to be accepted as 1, and level="14" died with a raw
+    TypeError from the comparison — both now fail validate_length's check."""
+    with pytest.raises(ValueError, match="'level' must be an integer"):
+        zeonta.wavelet_denoise(list(range(40)), window=32, level=bad)  # type: ignore[arg-type]
+
+
+def test_wavelet_denoise_level_is_in_the_name_only_when_not_the_default() -> None:
+    values = [100.0 + (i % 5) for i in range(40)]
+    default = zeonta.wavelet_denoise(values, window=32)
+    assert default.name == "WDENOISE_32_db4"
+    assert zeonta.wavelet_denoise(values, window=32, level=2).name == "WDENOISE_32_db4"
+    other = zeonta.wavelet_denoise(values, window=32, level=1)
+    assert other.name == "WDENOISE_32_db4_level=1"
+    assert pd.concat([default, other], axis=1).columns.is_unique
+
+
 def test_emd_imf1_extracts_the_fast_component_of_a_two_scale_signal() -> None:
     """A signal built from a fast oscillation plus a much slower trend:
     IMF1 should track the fast component and have far less spread than
@@ -628,8 +663,34 @@ def test_emd_imf1_rejects_window_below_sixteen() -> None:
 
 
 def test_emd_imf1_rejects_max_iterations_below_one() -> None:
-    with pytest.raises(ValueError, match="'max_iterations' must be an integer >= 1"):
+    with pytest.raises(ValueError, match="'max_iterations' must be >= 1"):
         zeonta.emd_imf1(list(range(1, 30)), max_iterations=0)
+
+
+@pytest.mark.parametrize("bad", [True, False, 2.0, "50"])
+def test_emd_imf1_rejects_non_integer_max_iterations(bad: object) -> None:
+    """Same rule as every length parameter (validate_length): a bool is not
+    an integer here, even though it subclasses int."""
+    with pytest.raises(ValueError, match="'max_iterations' must be an integer"):
+        zeonta.emd_imf1(list(range(1, 30)), max_iterations=bad)  # type: ignore[arg-type]
+
+
+def test_emd_imf1_names_non_default_sifting_parameters() -> None:
+    t = np.arange(40, dtype="float64")
+    signal = np.sin(2 * np.pi * t / 8) + 0.02 * t
+    default = zeonta.emd_imf1(signal, window=20)
+    assert default.name == "EMDIMF1_20"
+    assert zeonta.emd_imf1(signal, window=20, max_iterations=50, sd_threshold=0.25).name == (
+        "EMDIMF1_20"
+    )
+    assert zeonta.emd_imf1(signal, window=20, max_iterations=3).name == (
+        "EMDIMF1_20_max_iterations=3"
+    )
+    assert zeonta.emd_imf1(signal, window=20, sd_threshold=0.1).name == (
+        "EMDIMF1_20_sd_threshold=0.1"
+    )
+    both = zeonta.emd_imf1(signal, window=20, max_iterations=3, sd_threshold=0.1)
+    assert both.name == "EMDIMF1_20_max_iterations=3_sd_threshold=0.1"
 
 
 def test_emd_imf1_rejects_non_positive_sd_threshold() -> None:
@@ -684,6 +745,26 @@ def test_alma_matches_the_hand_computed_gaussian_weights() -> None:
 def test_alma_is_exact_on_a_flat_series() -> None:
     result = zeonta.alma([7.0] * 20, length=9)
     np.testing.assert_allclose(result.dropna().to_numpy(), 7.0)
+
+
+def test_alma_matches_a_per_window_loop_including_gaps() -> None:
+    """The vectorised form must reproduce the per-window Gaussian average,
+    NaN for every window touching a gap, to rounding error."""
+    rng = np.random.default_rng(21)
+    close = 100.0 + np.cumsum(rng.normal(size=500))
+    close[[50, 51, 260]] = np.nan
+    length, offset, sigma = 9, 0.85, 6.0
+    m = np.floor(offset * (length - 1))
+    s = length / sigma
+    weights = np.exp(-((np.arange(length) - m) ** 2) / (2.0 * s * s))
+    expected = np.full(close.shape[0], np.nan)
+    for i in range(length - 1, close.shape[0]):
+        window = close[i - length + 1 : i + 1]
+        if np.all(np.isfinite(window)):
+            expected[i] = np.dot(window, weights) / weights.sum()
+    result = zeonta.alma(close, length=length).to_numpy()
+    np.testing.assert_allclose(result, expected, rtol=0.0, atol=1e-12, equal_nan=True)
+    assert np.isnan(result[50:60]).all() and np.isfinite(result[60])
 
 
 def test_alma_rejects_a_length_below_two() -> None:

@@ -12,6 +12,7 @@ from ._core import (
     as_array,
     common_index,
     indicator,
+    param_suffix,
     rolling_mean,
     rolling_std,
     rolling_sum,
@@ -37,6 +38,37 @@ __all__ = [
 ]
 
 
+def _positive_or_nan(values: np.ndarray) -> np.ndarray:
+    """*values* with every non-positive or non-finite price replaced by ``NaN``.
+
+    A log or a ratio of prices is undefined at a price of exactly ``0`` (or
+    below). Masking those bars up front, before any ``np.log``/division,
+    keeps them from leaking ``inf`` — and ``inf - inf`` RuntimeWarnings in
+    later window arithmetic — into the result: the bad bar becomes an
+    ordinary missing value, which only blanks the windows that still
+    contain it. ``+inf`` is masked too, as an equally invalid price. Shared
+    with the log/return-based indicators in :mod:`zeonta.volatility` and
+    :mod:`zeonta.volume`.
+    """
+    result: np.ndarray = np.where(np.isfinite(values) & (values > 0.0), values, np.nan)
+    return result
+
+
+def _validate_ddof(ddof: int, length: int) -> int:
+    """Validate a delta-degrees-of-freedom parameter against its window *length*.
+
+    Must be an integer ``>= 0`` (``bool`` rejected) and strictly smaller than
+    *length* — at ``ddof >= length`` the deviation's divisor ``length - ddof``
+    is zero or negative. ``rolling_std`` already rejects that case, but only
+    once the input is long enough to fill a window; checking here makes the
+    rejection independent of input length. Shared with :func:`~zeonta.bbands`.
+    """
+    ddof = validate_length(ddof, "ddof", minimum=0)
+    if ddof >= length:
+        raise ValueError(f"'length' must be greater than ddof={ddof}, got {length}")
+    return ddof
+
+
 @indicator(
     category="statistics",
     summary="Rolling standard deviation of price.",
@@ -56,23 +88,28 @@ def stddev(close: ArrayLike, length: int = 20, ddof: int = 0) -> pd.Series:
     length:
         Look-back window.
     ddof:
-        Delta degrees of freedom. Must be ``< length``.
+        Delta degrees of freedom. An integer ``>= 0`` and ``< length``.
 
     Returns
     -------
     pandas.Series
-        Named ``STDDEV_{length}``.
+        Named ``STDDEV_{length}``; a non-default ``ddof`` is appended as
+        ``STDDEV_{length}_ddof{ddof}`` so two calls never share a name.
 
     Examples
     --------
     >>> import zeonta
     >>> float(zeonta.stddev([1.0, 2.0, 3.0, 4.0], length=4).iloc[-1])
     1.118033988749895
+    >>> zeonta.stddev([1.0, 2.0, 3.0, 4.0], length=4, ddof=1).name
+    'STDDEV_4_ddof=1'
     """
     length = validate_length(length)
+    ddof = _validate_ddof(ddof, length)
     values = as_array(close, "close")
     result = rolling_std(values, length, ddof=ddof)
-    return wrap_series(result, common_index(close), f"STDDEV_{length}")
+    name = f"STDDEV_{length}" + param_suffix(("ddof", ddof, 0))
+    return wrap_series(result, common_index(close), name)
 
 
 @indicator(
@@ -94,12 +131,13 @@ def variance(close: ArrayLike, length: int = 20, ddof: int = 0) -> pd.Series:
     length:
         Look-back window.
     ddof:
-        Delta degrees of freedom. Must be ``< length``.
+        Delta degrees of freedom. An integer ``>= 0`` and ``< length``.
 
     Returns
     -------
     pandas.Series
-        Named ``VAR_{length}``.
+        Named ``VAR_{length}``; a non-default ``ddof`` is appended as
+        ``VAR_{length}_ddof{ddof}`` so two calls never share a name.
 
     Examples
     --------
@@ -108,9 +146,11 @@ def variance(close: ArrayLike, length: int = 20, ddof: int = 0) -> pd.Series:
     1.25
     """
     length = validate_length(length)
+    ddof = _validate_ddof(ddof, length)
     values = as_array(close, "close")
     std = rolling_std(values, length, ddof=ddof)
-    return wrap_series(std * std, common_index(close), f"VAR_{length}")
+    name = f"VAR_{length}" + param_suffix(("ddof", ddof, 0))
+    return wrap_series(std * std, common_index(close), name)
 
 
 @indicator(
@@ -293,6 +333,13 @@ def mad(close: ArrayLike, length: int = 20) -> pd.Series:
     pandas.Series
         Named ``MAD_{length}``.
 
+    Notes
+    -----
+    ``MAD`` here is the *median* absolute deviation (about the window
+    median). pandas-ta's indicator of the same name is the *mean* absolute
+    deviation (about the window mean) — the quantity :func:`cci` uses — so
+    the two give different values under the same name.
+
     Examples
     --------
     >>> import zeonta
@@ -335,7 +382,9 @@ def log_return(close: ArrayLike, length: int = 1) -> pd.Series:
     Returns
     -------
     pandas.Series
-        Named ``LOGRET_{length}``.
+        Named ``LOGRET_{length}``. ``NaN`` for the first ``length`` bars, and
+        for any bar whose own or ``length``-bars-earlier close is
+        non-positive (the log is undefined there) rather than ``±inf``.
 
     Examples
     --------
@@ -345,7 +394,7 @@ def log_return(close: ArrayLike, length: int = 1) -> pd.Series:
     True
     """
     length = validate_length(length)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
     size = values.shape[0]
     result = np.full(size, np.nan, dtype="float64")
     if size > length:
@@ -503,7 +552,17 @@ def cumulative_return(close: ArrayLike) -> pd.Series:
     Returns
     -------
     pandas.Series
-        Named ``CUMRET``. Always ``0`` on the first bar.
+        Named ``CUMRET``, in percent. Always ``0`` on the first bar. A bar
+        with a non-positive close is ``NaN`` (a return to or from a price of
+        ``0`` is undefined) — and if the *first* close is non-positive, the
+        anchor itself is undefined, so every bar is ``NaN`` rather than
+        ``±inf``.
+
+    Notes
+    -----
+    The result is a *percentage* (``10.0`` reads as +10%). pandas-ta's
+    cumulative-return helpers report the same quantity as a *fraction*
+    (``0.10``), so values differ by a factor of 100 between the two.
 
     Examples
     --------
@@ -511,7 +570,7 @@ def cumulative_return(close: ArrayLike) -> pd.Series:
     >>> [round(v, 6) for v in zeonta.cumulative_return([100.0, 110.0, 90.0])]
     [0.0, 10.0, -10.0]
     """
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
     with np.errstate(divide="ignore", invalid="ignore"):
         result = (values / values[0] - 1.0) * 100.0
     return wrap_series(result, common_index(close), "CUMRET")
@@ -543,7 +602,16 @@ def drawdown(close: ArrayLike) -> pd.Series:
         the start of whatever series you pass in rather than a fixed
         *length* — prepending more history can only ever move the running
         peak higher (or leave it unchanged), so it can change every later
-        value the same way :func:`cumulative_return` does.
+        value the same way :func:`cumulative_return` does. A bar with a
+        non-positive close is ``NaN`` (treated as missing, so it neither
+        sets nor is measured against the running peak); bars after it
+        recover normally.
+
+    Notes
+    -----
+    The result is a *percentage* (``-40.0`` reads as a 40% decline).
+    pandas-ta's drawdown reports the same quantity as a *fraction*
+    (``-0.40``), so values differ by a factor of 100 between the two.
 
     Examples
     --------
@@ -555,16 +623,16 @@ def drawdown(close: ArrayLike) -> pd.Series:
     ----------
     https://en.wikipedia.org/wiki/Drawdown_(economics)
     """
-    values = as_array(close, "close")
+    # Non-positive prices are masked to NaN first, so the running peak below
+    # is always strictly positive (or NaN) and the division can never hit 0.
+    values = _positive_or_nan(as_array(close, "close"))
     # A plain np.maximum.accumulate would let one missing bar poison every
     # later running-peak value with NaN forever; pandas' own cummax skips
     # a NaN instead, holding the last real peak — the same
     # gap-does-not-poison-the-rest convention this library's running
     # totals (obv, adl) already follow, applied to a running maximum.
     running_peak = pd.Series(values).cummax().to_numpy()
-    with np.errstate(divide="ignore", invalid="ignore"):
-        result = np.where(running_peak != 0.0, (values - running_peak) / running_peak * 100.0, 0.0)
-    result = np.where(np.isfinite(running_peak), result, np.nan)
+    result = (values - running_peak) / running_peak * 100.0
     return wrap_series(result, common_index(close), "DD")
 
 
@@ -612,7 +680,8 @@ def realized_skewness(close: ArrayLike, length: int = 20) -> pd.Series:
         positive the opposite — the same sign convention as
         :func:`skewness`, on a differently normalized quantity. ``NaN`` for
         warm-up bars and wherever the window's realized variance is exactly
-        ``0`` (a perfectly flat window, undefined ratio).
+        ``0`` (a perfectly flat window, undefined ratio), and for any
+        window containing a return to or from a non-positive close.
 
     Examples
     --------
@@ -629,7 +698,7 @@ def realized_skewness(close: ArrayLike, length: int = 20) -> pd.Series:
     https://doi.org/10.1016/j.jfineco.2015.02.009
     """
     length = validate_length(length, minimum=2)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
 
     with np.errstate(divide="ignore", invalid="ignore"):
         log_returns = np.diff(np.log(values))
@@ -686,7 +755,9 @@ def realized_kurtosis(close: ArrayLike, length: int = 20) -> pd.Series:
         :func:`kurtosis`, this is not *excess* kurtosis — there is no ``-3``
         term, so a normal-like return process reads near the fourth
         standardized moment of ``3``, not near ``0``). ``NaN`` for warm-up
-        bars and wherever the window's realized variance is exactly ``0``.
+        bars and wherever the window's realized variance is exactly ``0``,
+        and for any window containing a return to or from a non-positive
+        close.
 
     Examples
     --------
@@ -703,7 +774,7 @@ def realized_kurtosis(close: ArrayLike, length: int = 20) -> pd.Series:
     https://doi.org/10.1016/j.jfineco.2015.02.009
     """
     length = validate_length(length, minimum=2)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
 
     with np.errstate(divide="ignore", invalid="ignore"):
         log_returns = np.diff(np.log(values))

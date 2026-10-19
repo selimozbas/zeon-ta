@@ -12,6 +12,8 @@ what keeps RSI, ATR and ADX numerically consistent with each other.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 __all__ = ["ema_values", "first_full_window", "super_smoother_values", "wilder_values"]
@@ -23,13 +25,16 @@ def first_full_window(values: np.ndarray, length: int) -> int:
     Returns ``-1`` when no such window exists, which callers treat as "the result
     is entirely NaN".
     """
-    finite = np.isfinite(values)
-    run = 0
-    for i in range(values.shape[0]):
-        run = run + 1 if finite[i] else 0
-        if run >= length:
-            return i
-    return -1
+    size = values.shape[0]
+    if length <= 0:
+        return 0 if size else -1
+    if size < length:
+        return -1
+    # Vectorised: count the finite bars in every length-bar window via a
+    # prefix sum, then take the first window whose count is full.
+    prefix = np.concatenate(([0], np.cumsum(np.isfinite(values), dtype=np.int64)))
+    full = np.flatnonzero(prefix[length:] - prefix[:-length] == length)
+    return int(full[0]) + length - 1 if full.size else -1
 
 
 def _seeded_recursive(values: np.ndarray, length: int, alpha: float) -> np.ndarray:
@@ -40,15 +45,19 @@ def _seeded_recursive(values: np.ndarray, length: int, alpha: float) -> np.ndarr
 
     out[seed_index] = values[seed_index - length + 1 : seed_index + 1].mean()
     one_minus = 1.0 - alpha
-    previous = out[seed_index]
-    for i in range(seed_index + 1, values.shape[0]):
-        value = values[i]
-        if not np.isfinite(value):
-            # Keep the recursion alive across gaps rather than poisoning the tail.
-            out[i] = previous
-            continue
-        previous = alpha * value + one_minus * previous
-        out[i] = previous
+    previous = float(out[seed_index])
+    # The recursion runs on plain Python floats: ``tolist()`` converts the
+    # tail once, and ``math.isfinite`` on a float is far cheaper than
+    # ``np.isfinite`` on a NumPy scalar. Both are IEEE-754 doubles, so the
+    # arithmetic — and therefore the output — is bit-for-bit identical.
+    tail = values[seed_index + 1 :].tolist()
+    smoothed = [0.0] * len(tail)
+    for i, value in enumerate(tail):
+        if math.isfinite(value):
+            previous = alpha * value + one_minus * previous
+        # else: keep the recursion alive across gaps rather than poisoning the tail.
+        smoothed[i] = previous
+    out[seed_index + 1 :] = smoothed
     return out
 
 
@@ -83,32 +92,36 @@ def super_smoother_values(values: np.ndarray, length: float) -> np.ndarray:
     no trouble with even though the public :func:`zeonta.super_smoother`
     only ever passes it a whole number of bars.
     """
-    size = values.shape[0]
-    a1 = np.exp(-1.414 * np.pi / length)
-    b1 = 2.0 * a1 * np.cos(1.414 * np.pi / length)
+    a1 = float(np.exp(-1.414 * np.pi / length))
+    b1 = 2.0 * a1 * float(np.cos(1.414 * np.pi / length))
     c2 = b1
     c3 = -a1 * a1
     c1 = 1.0 - c2 - c3
 
-    result = np.full(size, np.nan, dtype="float64")
-    prev_price = np.nan
-    f1 = np.nan
-    f2 = np.nan
+    nan = math.nan
+    prev_price = nan
+    f1 = nan
+    f2 = nan
+    isfinite = math.isfinite
 
-    for i in range(size):
-        price = values[i]
-        if not np.isfinite(price):
+    # Plain-float loop over ``tolist()`` for the same reason as
+    # _seeded_recursive(): identical IEEE-754 arithmetic, a fraction of the
+    # per-element overhead of NumPy scalars.
+    prices = values.tolist()
+    filtered_values = [nan] * len(prices)
+    for i, price in enumerate(prices):
+        if not isfinite(price):
             # Hold the last filtered value through a gap rather than
             # poisoning the recursion, the same convention ema_values() uses.
-            result[i] = f1
+            filtered_values[i] = f1
             continue
-        if not (np.isfinite(f1) and np.isfinite(f2) and np.isfinite(prev_price)):
+        if not (isfinite(f1) and isfinite(f2) and isfinite(prev_price)):
             filtered = price
         else:
             filtered = c1 * (price + prev_price) / 2.0 + c2 * f1 + c3 * f2
-        result[i] = filtered
+        filtered_values[i] = filtered
         f2 = f1
         f1 = filtered
         prev_price = price
 
-    return result
+    return np.array(filtered_values, dtype="float64")

@@ -15,7 +15,7 @@ from typing import Any
 
 import pandas as pd
 
-from ._core import get_spec, iter_specs
+from ._core import OHLCV_FIELDS, get_spec, iter_specs
 
 __all__ = ["ZeonTAAccessor"]
 
@@ -54,8 +54,23 @@ class ZeonTAAccessor:
         except KeyError as exc:
             raise AttributeError(str(exc)) from None
 
+        params = list(spec.params)
+
         def call(*args: Any, **kwargs: Any) -> Any:
             series = [self._series(field, spec.name) for field in spec.inputs]
+            # Optional keyword parameters named after an OHLCV field (e.g.
+            # supertrend's ``open``, only needed for some ``source`` values)
+            # are filled from the frame too, unless the caller passed them
+            # (by keyword or positionally) or the frame has no such column.
+            passed_positionally = set(params[: len(args)])
+            for name in params:
+                if (
+                    name in OHLCV_FIELDS
+                    and name not in kwargs
+                    and name not in passed_positionally
+                    and name in self._columns
+                ):
+                    kwargs[name] = self._frame[self._columns[name]]
             return spec.func(*series, *args, **kwargs)
 
         call.__name__ = spec.name

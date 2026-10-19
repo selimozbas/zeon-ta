@@ -16,6 +16,7 @@ from ._core import (
     common_index,
     ema_values,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_same_length,
     rolling_linreg,
@@ -26,10 +27,12 @@ from ._core import (
     rolling_sum,
     validate_length,
     validate_multiplier,
+    validate_wavelet,
     wilder_values,
     wrap_frame,
     wrap_series,
 )
+from .statistics import _positive_or_nan, _validate_ddof
 
 __all__ = [
     "abdi_ranaldo_spread",
@@ -145,6 +148,15 @@ def atr(high: ArrayLike, low: ArrayLike, close: ArrayLike, length: int = 14) -> 
     pandas.Series
         Named ``ATR_{length}``; the first ``length - 1`` bars are ``NaN``.
 
+    Notes
+    -----
+    Bar 0's true range (``High - Low``, there being no previous close) is
+    included in the SMA seed, so the first value lands on bar
+    ``length - 1`` — matching TradingView. TA-Lib and pandas-ta skip bar 0
+    and seed from bars ``1..length`` instead, starting one bar later; early
+    values therefore differ from theirs, converging as Wilder's smoothing
+    forgets the seed.
+
     Examples
     --------
     >>> import zeonta
@@ -196,12 +208,22 @@ def bbands(
         Standard-deviation multiplier.
     ddof:
         Delta degrees of freedom for the deviation. ``0`` (population) matches
-        charting platforms; ``1`` gives the sample estimate.
+        charting platforms; ``1`` gives the sample estimate. An integer
+        ``>= 0`` and ``< length``.
 
     Returns
     -------
     pandas.DataFrame
         Columns ``BBL_{length}_{std}``, ``BBM_...``, ``BBU_...``, ``BBB_...``, ``BBP_...``.
+        A non-default ``ddof`` is appended to every column
+        (``BBL_20_2.0_ddof=1``) so two calls never share column names.
+
+    Notes
+    -----
+    ``BBB`` is a plain fraction, ``(Upper - Lower) / Middle`` (``0.08``
+    reads as bands 8% of the middle apart). pandas-ta and ``ta`` use the
+    same ``BBB`` name for that ratio multiplied by 100, so values differ by
+    a factor of 100 between the libraries.
 
     Examples
     --------
@@ -209,9 +231,12 @@ def bbands(
     >>> out = zeonta.bbands([10] * 25)
     >>> float(out.iloc[-1]["BBB_20_2.0"])
     0.0
+    >>> list(zeonta.bbands([10] * 25, ddof=1).columns)[0]
+    'BBL_20_2.0_ddof=1'
     """
     length = validate_length(length, minimum=2)
     multiplier = validate_multiplier(std, "std")
+    ddof = _validate_ddof(ddof, length)
 
     values = as_array(close, "close")
     middle = rolling_mean(values, length)
@@ -226,7 +251,7 @@ def bbands(
     bandwidth = np.where(np.isfinite(middle) & (span == 0.0), 0.0, bandwidth)
     percent = np.where(np.isfinite(middle) & (span == 0.0), 0.5, percent)
 
-    suffix = f"{length}_{multiplier}"
+    suffix = f"{length}_{multiplier}" + param_suffix(("ddof", ddof, 0))
     order = [f"BBL_{suffix}", f"BBM_{suffix}", f"BBU_{suffix}", f"BBB_{suffix}", f"BBP_{suffix}"]
     return wrap_frame(
         dict(zip(order, (lower, middle, upper, bandwidth, percent), strict=True)),
@@ -279,13 +304,17 @@ def keltner(
     Returns
     -------
     pandas.DataFrame
-        Columns ``KCL_{length}_{multiplier}``, ``KCM_...``, ``KCU_...``.
+        Columns ``KCL_{length}_{multiplier}``, ``KCM_...``, ``KCU_...``. A
+        non-default ``atr_length`` is appended to every column
+        (``KCL_20_2.0_atr_length=20``) so two calls never share column names.
 
     Examples
     --------
     >>> import zeonta
     >>> list(zeonta.keltner([2] * 30, [1] * 30, [1.5] * 30).columns)
     ['KCL_20_2.0', 'KCM_20_2.0', 'KCU_20_2.0']
+    >>> list(zeonta.keltner([2] * 30, [1] * 30, [1.5] * 30, atr_length=20).columns)[0]
+    'KCL_20_2.0_atr_length=20'
     """
     length = validate_length(length)
     atr_length = validate_length(atr_length, "atr_length")
@@ -302,7 +331,7 @@ def keltner(
     upper = middle + factor * ranges
     lower = middle - factor * ranges
 
-    suffix = f"{length}_{factor}"
+    suffix = f"{length}_{factor}" + param_suffix(("atr_length", atr_length, 10))
     order = [f"KCL_{suffix}", f"KCM_{suffix}", f"KCU_{suffix}"]
     return wrap_frame(
         dict(zip(order, (lower, middle, upper), strict=True)),
@@ -354,6 +383,19 @@ def squeeze(
     pandas.DataFrame
         Columns ``SQZ_ON``, ``SQZ_OFF`` (``1.0``/``0.0`` flags) and ``SQZ_MOM``
         (the momentum histogram), suffixed with the settings.
+
+    Notes
+    -----
+    The Keltner Channel here is this library's own :func:`keltner`
+    construction — ``EMA(Close, kc_length) ± kc_multiplier * ATR(kc_length)``
+    with Wilder-smoothed ATR. LazyBear's TradingView script and pandas-ta
+    instead use ``SMA(Close, kc_length) ± kc_multiplier * SMA(TrueRange,
+    kc_length)``, so the channel edges — and therefore which bars are flagged
+    on or off — differ from those tools even at identical settings.
+
+    ``SQZ_OFF`` is simply the complement of ``SQZ_ON`` (``1.0`` whenever the
+    Bollinger Bands are *not* entirely inside the Keltner Channel); there is
+    no separate third "no squeeze" state as in some charting scripts.
 
     Examples
     --------
@@ -506,14 +548,20 @@ def wavelet_variance(
         Closing prices.
     window:
         Bars per rolling decomposition. Must be an exact multiple of
-        ``2**level`` (a hard MODWT requirement — see ``pywt.swt``); the
-        defaults (64, level 5) satisfy this with ``2**5 = 32``.
+        ``2**level`` — not a property of the MODWT itself (which is defined
+        for any length), but a requirement of ``pywt.swt``, the stationary
+        wavelet transform this function computes it with. The defaults
+        (64, level 5) satisfy this with ``2**5 = 32``.
     wavelet:
         Any discrete wavelet name PyWavelets recognises. ``"db4"`` matches
         this library's other wavelet-based indicator, :func:`wavelet_denoise`;
         published wavelet-variance software (e.g. MATLAB's ``modwtvar``)
-        more often defaults to ``"sym4"`` — both are valid choices, the
-        difference is which filter shape is assumed for the finest scale.
+        more often defaults to ``"sym4"``. Here the two give the same values
+        up to floating-point rounding: they are different spectral factors
+        of the same squared-gain filter, and the mean squared coefficient of
+        a circular (periodized) decomposition depends only on that gain. A
+        different filter length or family (``"haar"``, ``"db2"``, ...) does
+        change the result.
     level:
         Number of scales to compute. Must be >= 1 and satisfy the
         *window* constraint above.
@@ -522,7 +570,12 @@ def wavelet_variance(
     -------
     pandas.DataFrame
         Columns ``WVAR_1`` (finest) through ``WVAR_{level}`` (coarsest).
-        The first ``window - 1`` rows are ``NaN``.
+        The first ``window - 1`` rows are ``NaN``. A non-default ``window``
+        and/or ``wavelet`` is appended to every column, in that order
+        (``WVAR_1_window=32``, ``WVAR_1_wavelet=sym4``,
+        ``WVAR_1_window=32_wavelet=sym4``), so two calls never share column
+        names. ``level`` is not appended: it only sets how many columns
+        there are — ``WVAR_k`` itself is identical for every ``level >= k``.
 
     Notes
     -----
@@ -540,7 +593,7 @@ def wavelet_variance(
     >>> noisy = np.cumsum(rng.normal(size=32)) + 100.0
     >>> result = zeonta.wavelet_variance(noisy, window=16, level=2)
     >>> list(result.columns)
-    ['WVAR_1', 'WVAR_2']
+    ['WVAR_1_window=16', 'WVAR_2_window=16']
     >>> result.iloc[:15].isna().all().all()
     np.True_
     >>> [round(v, 6) for v in result.iloc[-1]]
@@ -551,18 +604,20 @@ def wavelet_variance(
     https://staff.washington.edu/dbp/wmtsa.html
     """
     window = validate_length(window, "window", minimum=2)
-    if level < 1:
-        raise ValueError(f"'level' must be >= 1, got {level}")
+    level = validate_length(level, "level")
+    wavelet = validate_wavelet(wavelet)
     span = 2**level
     if window % span != 0:
         raise ValueError(
-            f"'window' ({window}) must be an exact multiple of 2**level ({span}) "
-            "for a MODWT decomposition"
+            f"'window' ({window}) must be an exact multiple of 2**level ({span}), "
+            "as required by pywt.swt"
         )
 
     values = as_array(close, "close")
     size = values.shape[0]
-    columns = {f"WVAR_{lvl}": np.full(size, np.nan, dtype="float64") for lvl in range(1, level + 1)}
+    suffix = param_suffix(("window", window, 64), ("wavelet", wavelet, "db4"))
+    names = [f"WVAR_{lvl}{suffix}" for lvl in range(1, level + 1)]
+    columns = {name: np.full(size, np.nan, dtype="float64") for name in names}
 
     for i in range(window - 1, size):
         segment = values[i - window + 1 : i + 1]
@@ -576,10 +631,10 @@ def wavelet_variance(
         )
         # trim_approx=True orders coeffs as [cA_level, cD_level, ..., cD_1];
         # reversing the detail bands puts them in level order, 1..level.
-        for lvl, detail in enumerate(reversed(coeffs[1:]), start=1):
-            columns[f"WVAR_{lvl}"][i] = float(np.mean(detail**2))
+        for name, detail in zip(names, reversed(coeffs[1:]), strict=True):
+            columns[name][i] = float(np.mean(detail**2))
 
-    return wrap_frame(columns, common_index(close), order=list(columns))
+    return wrap_frame(columns, common_index(close), order=names)
 
 
 @indicator(
@@ -608,6 +663,13 @@ def natr(high: ArrayLike, low: ArrayLike, close: ArrayLike, length: int = 14) ->
     -------
     pandas.Series
         Named ``NATR_{length}``; the first ``length - 1`` bars are ``NaN``.
+
+    Notes
+    -----
+    Inherits :func:`atr`'s seeding: bar 0's ``High - Low`` is part of the
+    seed, so the first value lands on bar ``length - 1`` (as on TradingView),
+    one bar earlier than TA-Lib's and pandas-ta's ``NATR``, whose early
+    values therefore differ.
 
     Examples
     --------
@@ -800,7 +862,9 @@ def corwin_schultz_spread(high: ArrayLike, low: ArrayLike) -> pd.Series:
     -------
     pandas.Series
         Named ``CS``, as a fraction of price (``0.01`` reads as a 1% quoted
-        spread). ``NaN`` on the first bar (no previous bar to pair with).
+        spread). ``NaN`` on the first bar (no previous bar to pair with). A
+        non-positive price is treated as missing, so only the two bar pairs
+        that include it are ``NaN`` (never ``inf``).
 
     Notes
     -----
@@ -831,8 +895,8 @@ def corwin_schultz_spread(high: ArrayLike, low: ArrayLike) -> pd.Series:
     https://doi.org/10.1111/j.1540-6261.2012.01729.x
     """
     require_aligned_index(high=high, low=low)
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
     size = require_same_length(high=high_values, low=low_values)
 
     result = np.full(size, np.nan, dtype="float64")
@@ -972,7 +1036,8 @@ def accbands(
     -------
     pandas.DataFrame
         Columns ``ACCBL_{length}`` (lower), ``ACCBM_{length}`` (middle),
-        ``ACCBU_{length}`` (upper).
+        ``ACCBU_{length}`` (upper). A non-default ``c`` is appended to every
+        column (``ACCBL_20_c=3.0``) so two calls never share column names.
 
     Examples
     --------
@@ -1005,7 +1070,8 @@ def accbands(
     lower = rolling_mean(low_values * (1.0 - ratio), length)
     middle = rolling_mean(close_values, length)
 
-    order = [f"ACCBL_{length}", f"ACCBM_{length}", f"ACCBU_{length}"]
+    suffix = f"{length}" + param_suffix(("c", factor, 4.0))
+    order = [f"ACCBL_{suffix}", f"ACCBM_{suffix}", f"ACCBU_{suffix}"]
     return wrap_frame(
         dict(zip(order, (lower, middle, upper), strict=True)),
         common_index(high, low, close),
@@ -1059,7 +1125,9 @@ def parkinson_volatility(high: ArrayLike, low: ArrayLike, length: int = 20) -> p
     -------
     pandas.Series
         Named ``PARKV_{length}``, in percent, not annualized — multiply
-        by ``sqrt(periods_per_year)`` to annualize.
+        by ``sqrt(periods_per_year)`` to annualize. A non-positive price is
+        treated as missing, so only the windows containing it are ``NaN``
+        (never ``inf``).
 
     Notes
     -----
@@ -1081,8 +1149,8 @@ def parkinson_volatility(high: ArrayLike, low: ArrayLike, length: int = 20) -> p
     """
     length = validate_length(length)
     require_aligned_index(high=high, low=low)
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
     require_same_length(high=high_values, low=low_values)
 
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1122,7 +1190,8 @@ def garman_klass_volatility(
     -------
     pandas.Series
         Named ``GKV_{length}``, in percent, not annualized — multiply by
-        ``sqrt(periods_per_year)`` to annualize.
+        ``sqrt(periods_per_year)`` to annualize. A non-positive price is
+        treated as missing, so only the windows containing it are ``NaN``.
 
     Examples
     --------
@@ -1141,10 +1210,10 @@ def garman_klass_volatility(
     """
     length = validate_length(length)
     require_aligned_index(open=open, high=high, low=low, close=close)
-    open_values = as_array(open, "open")
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
-    close_values = as_array(close, "close")
+    open_values = _positive_or_nan(as_array(open, "open"))
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
+    close_values = _positive_or_nan(as_array(close, "close"))
     require_same_length(open=open_values, high=high_values, low=low_values, close=close_values)
 
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1200,7 +1269,8 @@ def rogers_satchell_volatility(
     -------
     pandas.Series
         Named ``RSV_{length}``, in percent, not annualized — multiply by
-        ``sqrt(periods_per_year)`` to annualize.
+        ``sqrt(periods_per_year)`` to annualize. A non-positive price is
+        treated as missing, so only the windows containing it are ``NaN``.
 
     Examples
     --------
@@ -1219,10 +1289,10 @@ def rogers_satchell_volatility(
     """
     length = validate_length(length)
     require_aligned_index(open=open, high=high, low=low, close=close)
-    open_values = as_array(open, "open")
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
-    close_values = as_array(close, "close")
+    open_values = _positive_or_nan(as_array(open, "open"))
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
+    close_values = _positive_or_nan(as_array(close, "close"))
     require_same_length(open=open_values, high=high_values, low=low_values, close=close_values)
 
     per_bar = _rogers_satchell_per_bar(open_values, high_values, low_values, close_values)
@@ -1270,7 +1340,9 @@ def yang_zhang_volatility(
     -------
     pandas.Series
         Named ``YZV_{length}``, in percent, not annualized — multiply by
-        ``sqrt(periods_per_year)`` to annualize.
+        ``sqrt(periods_per_year)`` to annualize. A non-positive price is
+        treated as missing, so only the windows containing it (or, via the
+        overnight term, the next bar's open) are ``NaN``.
 
     Examples
     --------
@@ -1289,10 +1361,10 @@ def yang_zhang_volatility(
     """
     length = validate_length(length, minimum=2)
     require_aligned_index(open=open, high=high, low=low, close=close)
-    open_values = as_array(open, "open")
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
-    close_values = as_array(close, "close")
+    open_values = _positive_or_nan(as_array(open, "open"))
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
+    close_values = _positive_or_nan(as_array(close, "close"))
     require_same_length(open=open_values, high=high_values, low=low_values, close=close_values)
 
     previous_close = np.concatenate(([np.nan], close_values[:-1]))
@@ -1346,7 +1418,9 @@ def abdi_ranaldo_spread(high: ArrayLike, low: ArrayLike, close: ArrayLike) -> pd
     -------
     pandas.Series
         Named ``AR``, as a fraction of price (``0.01`` reads as a 1% quoted
-        spread). ``NaN`` on the first bar (no previous bar to pair with).
+        spread). ``NaN`` on the first bar (no previous bar to pair with). A
+        non-positive price is treated as missing, so only the two bar pairs
+        that include it are ``NaN`` (never ``inf``).
 
     Notes
     -----
@@ -1370,9 +1444,9 @@ def abdi_ranaldo_spread(high: ArrayLike, low: ArrayLike, close: ArrayLike) -> pd
     https://doi.org/10.1093/rfs/hhx084
     """
     require_aligned_index(high=high, low=low, close=close)
-    high_values = as_array(high, "high")
-    low_values = as_array(low, "low")
-    close_values = as_array(close, "close")
+    high_values = _positive_or_nan(as_array(high, "high"))
+    low_values = _positive_or_nan(as_array(low, "low"))
+    close_values = _positive_or_nan(as_array(close, "close"))
     size = require_same_length(high=high_values, low=low_values, close=close_values)
 
     result = np.full(size, np.nan, dtype="float64")
@@ -1422,7 +1496,9 @@ def roll_spread(close: ArrayLike, length: int = 21) -> pd.Series:
         warm-up bars, and for any window whose returns have non-negative
         serial covariance — the estimator is simply undefined there (Roll,
         1984; see also Harris, 1990, on this well-known limitation), not
-        zero or a negative "spread".
+        zero or a negative "spread". A non-positive close is treated as
+        missing, so only the windows containing a return to or from it are
+        ``NaN``.
 
     Notes
     -----
@@ -1445,7 +1521,7 @@ def roll_spread(close: ArrayLike, length: int = 21) -> pd.Series:
     https://doi.org/10.1111/j.1540-6261.1984.tb03897.x
     """
     length = validate_length(length, minimum=4)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
     size = values.shape[0]
 
     result = np.full(size, np.nan, dtype="float64")
@@ -1510,7 +1586,9 @@ def bipower_variation(close: ArrayLike, window: int = 20) -> pd.Series:
     Returns
     -------
     pandas.Series
-        Named ``BV_{window}``. Always ``>= 0``. ``NaN`` for warm-up bars.
+        Named ``BV_{window}``. Always ``>= 0``. ``NaN`` for warm-up bars,
+        and for any window containing a return to or from a non-positive
+        close (treated as missing, never ``inf``).
 
     Notes
     -----
@@ -1531,7 +1609,7 @@ def bipower_variation(close: ArrayLike, window: int = 20) -> pd.Series:
     https://doi.org/10.1093/jjfinec/nbi022
     """
     window = validate_length(window, "window", minimum=2)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
     size = values.shape[0]
 
     result = np.full(size, np.nan, dtype="float64")
@@ -1581,7 +1659,9 @@ def realized_semivariance(close: ArrayLike, length: int = 20) -> pd.DataFrame:
     -------
     pandas.DataFrame
         Columns ``RSPOS_{length}`` and ``RSNEG_{length}``, both ``>= 0``.
-        ``NaN`` for warm-up bars. Roles ``"positive"`` and ``"negative"``.
+        ``NaN`` for warm-up bars, and for any window containing a return to
+        or from a non-positive close (treated as missing, never ``inf``).
+        Roles ``"positive"`` and ``"negative"``.
 
     Examples
     --------
@@ -1596,14 +1676,15 @@ def realized_semivariance(close: ArrayLike, length: int = 20) -> pd.DataFrame:
     https://doi.org/10.1093/acprof:oso/9780199549498.003.0007
     """
     length = validate_length(length, minimum=1)
-    values = as_array(close, "close")
+    values = _positive_or_nan(as_array(close, "close"))
 
     with np.errstate(divide="ignore", invalid="ignore"):
         log_returns = np.diff(np.log(values))
     positive_sq = np.where(log_returns > 0.0, log_returns**2, 0.0)
     negative_sq = np.where(log_returns <= 0.0, log_returns**2, 0.0)
-    # A NaN log-return (e.g. a non-positive close) must poison the window
-    # sum, not silently drop out via the comparisons above.
+    # A NaN log-return (a missing or non-positive close, masked to NaN above)
+    # must poison the window sum, not silently drop out via the comparisons
+    # above.
     positive_sq = np.where(np.isnan(log_returns), np.nan, positive_sq)
     negative_sq = np.where(np.isnan(log_returns), np.nan, negative_sq)
 

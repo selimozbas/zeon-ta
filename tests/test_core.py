@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -18,11 +20,70 @@ from zeonta._core import (
     rolling_mean_abs_dev,
     rolling_std,
     rolling_wma,
+    super_smoother_values,
+    validate_choice,
+    validate_fast_slow,
     validate_length,
     validate_multiplier,
     wilder_values,
     wrap_series,
 )
+
+
+def _reference_first_full_window(values: np.ndarray, length: int) -> int:
+    """The original per-element scan, kept as the oracle for the vectorised one."""
+    run = 0
+    for i in range(values.shape[0]):
+        run = run + 1 if np.isfinite(values[i]) else 0
+        if run >= length:
+            return i
+    return -1
+
+
+def _reference_seeded(values: np.ndarray, length: int, alpha: float) -> np.ndarray:
+    """The original NumPy-scalar recursion behind ema_values()/wilder_values()."""
+    out = np.full(values.shape[0], np.nan)
+    seed = _reference_first_full_window(values, length)
+    if seed < 0:
+        return out
+    out[seed] = values[seed - length + 1 : seed + 1].mean()
+    previous = out[seed]
+    for i in range(seed + 1, values.shape[0]):
+        if np.isfinite(values[i]):
+            previous = alpha * values[i] + (1.0 - alpha) * previous
+        out[i] = previous
+    return out
+
+
+def _reference_super_smoother(values: np.ndarray, length: float) -> np.ndarray:
+    """The original NumPy-scalar Super Smoother loop."""
+    a1 = np.exp(-1.414 * np.pi / length)
+    c2 = 2.0 * a1 * np.cos(1.414 * np.pi / length)
+    c3 = -a1 * a1
+    c1 = 1.0 - c2 - c3
+    out = np.full(values.shape[0], np.nan)
+    prev_price = f1 = f2 = np.nan
+    for i in range(values.shape[0]):
+        price = values[i]
+        if not np.isfinite(price):
+            out[i] = f1
+            continue
+        if not (np.isfinite(f1) and np.isfinite(f2) and np.isfinite(prev_price)):
+            filtered = price
+        else:
+            filtered = c1 * (price + prev_price) / 2.0 + c2 * f1 + c3 * f2
+        out[i] = filtered
+        f2, f1, prev_price = f1, filtered, price
+    return out
+
+
+def _gappy_walk(size: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    values = 100.0 + rng.normal(size=size).cumsum()
+    values[rng.random(size) < 0.03] = np.nan
+    values[:7] = np.nan
+    values[size // 2 : size // 2 + 4] = np.inf
+    return values
 
 
 class TestAsArray:
@@ -66,6 +127,30 @@ class TestValidation:
     def test_multiplier_rejects_non_finite_values(self) -> None:
         with pytest.raises(ValueError, match="must be finite"):
             validate_multiplier(float("inf"))
+
+    def test_multiplier_with_minus_infinity_minimum_accepts_any_finite_real(self) -> None:
+        assert validate_multiplier(-2.5, "q", minimum=-math.inf) == -2.5
+        assert validate_multiplier(0, "q", minimum=-math.inf) == 0.0
+        with pytest.raises(ValueError, match="'q' must be finite"):
+            validate_multiplier(math.inf, "q", minimum=-math.inf)
+
+    def test_fast_slow_returns_plain_ints_and_enforces_order(self) -> None:
+        assert validate_fast_slow(np.int64(3), 5) == (3, 5)
+        with pytest.raises(ValueError, match="'fast' must be smaller than 'slow', got fast=5"):
+            validate_fast_slow(5, 5)
+        with pytest.raises(ValueError, match="'short' must be smaller than 'long'"):
+            validate_fast_slow(9, 4, "short", "long")
+        with pytest.raises(ValueError, match="'fast' must be >= 2, got 1"):
+            validate_fast_slow(1, 5, minimum=2)
+
+    def test_choice_accepts_a_listed_value_and_names_the_options(self) -> None:
+        assert validate_choice("ema", "mode", ("sma", "ema")) == "ema"
+        with pytest.raises(ValueError, match="'mode' must be 'sma' or 'ema', got 'x'"):
+            validate_choice("x", "mode", ("sma", "ema"))
+        with pytest.raises(ValueError, match="'src' must be 'a', 'b' or 'c', got 'd'"):
+            validate_choice("d", "src", ("a", "b", "c"))
+        with pytest.raises(ValueError, match="'only' must be 'a', got 'b'"):
+            validate_choice("b", "only", ("a",))
 
     def test_multiplier_rejects_zero(self) -> None:
         with pytest.raises(ValueError, match="must be > 0"):
@@ -234,3 +319,56 @@ class TestSmoothing:
     def test_wilder_is_slower_than_ema_at_the_same_length(self) -> None:
         values = np.concatenate([np.zeros(50), np.ones(20)])
         assert wilder_values(values, 10)[-1] < ema_values(values, 10)[-1]
+
+    def test_first_full_window_with_no_full_window_despite_enough_bars(self) -> None:
+        assert first_full_window(np.array([1.0, np.nan, 1.0, np.nan, 1.0]), 2) == -1
+
+    def test_first_full_window_with_a_non_positive_length_is_the_first_bar(self) -> None:
+        assert first_full_window(np.array([np.nan, 1.0]), 0) == 0
+
+    def test_first_full_window_matches_the_per_element_scan(self) -> None:
+        rng = np.random.default_rng(5)
+        for _ in range(300):
+            values = rng.normal(size=int(rng.integers(1, 30)))
+            values[rng.random(values.size) < rng.random()] = np.nan
+            for length in range(1, 8):
+                assert first_full_window(values, length) == _reference_first_full_window(
+                    values, length
+                )
+
+    @pytest.mark.parametrize("length", [2, 14, 20])
+    def test_recursive_smoothers_are_bit_identical_to_the_numpy_scalar_loop(
+        self, length: int
+    ) -> None:
+        """The plain-float fast path must not change a single bit, NaN gaps included."""
+        values = _gappy_walk(20_000, seed=length)
+        ema = ema_values(values, length)
+        wilder = wilder_values(values, length)
+        assert ema.tobytes() == _reference_seeded(values, length, 2.0 / (length + 1.0)).tobytes()
+        assert wilder.tobytes() == _reference_seeded(values, length, 1.0 / length).tobytes()
+
+    @pytest.mark.parametrize("length", [10.0, 7.5])
+    def test_super_smoother_is_bit_identical_to_the_numpy_scalar_loop(self, length: float) -> None:
+        values = _gappy_walk(20_000, seed=int(length))
+        result = super_smoother_values(values, length)
+        assert result.dtype == np.float64
+        assert result.tobytes() == _reference_super_smoother(values, length).tobytes()
+
+
+def test_validate_wavelet_rejects_unknown_names_and_non_strings() -> None:
+    from zeonta._core import validate_wavelet
+
+    assert validate_wavelet("db4") == "db4"
+    for bad in ("not-a-wavelet", 4, None):
+        with pytest.raises(ValueError, match="'wavelet' must be a discrete wavelet"):
+            validate_wavelet(bad)  # type: ignore[arg-type]
+
+
+def test_wavelet_indicators_reject_a_bad_wavelet_even_on_short_input() -> None:
+    """PyWavelets only complains once a full window is decomposed, so this
+    must be checked up front — otherwise a short input accepts any string."""
+    import zeonta
+
+    for func in (zeonta.wavelet_denoise, zeonta.wavelet_variance):
+        with pytest.raises(ValueError, match="'wavelet'"):
+            func([1.0, 2.0, 3.0], wavelet="nope")

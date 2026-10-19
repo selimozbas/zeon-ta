@@ -8,6 +8,103 @@ that covers and what counts as a patch, minor, or major change.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-10-19
+
+A second, broader review: every indicator's output cross-checked against
+TA-Lib 0.8.2, pandas-ta-classic and `ta` (≈70 overlapping indicators — no
+formula-level bugs in the classic set; where the three disagreed, zeonta
+already sided with TA-Lib or the textbook formula), every indicator fuzzed
+for look-ahead (none undocumented) and adversarial input, plus a
+code-quality pass. Every fix below was reproduced before and verified after.
+
+### Fixed
+
+- **`connors_rsi`**: the percent-rank term counted the current bar in its
+  own window with `<=`, so it always ranked itself. It now ranks the current
+  1-bar return against the *previous* `rank_length` returns, counting only
+  strictly smaller ones — TA-Lib's CRSI / Connors' own definition (verified
+  against TA-Lib RSI plus an independent percent rank to 2.8e-14). Values
+  change, and the first value moves one bar later.
+- **`parabolic_sar`**: on a reversal bar that also made a new extreme, the
+  new stop could land *inside* that bar's own range. The reversal SAR is now
+  clamped outside the reversal bar and the bar before it, matching TA-Lib
+  and pandas-ta on every reversal bar of the test fixture. Only reversal-bar
+  values change.
+- **Output-name collisions**: parameters that changed an indicator's values
+  but not its column names made `pd.concat` of two calls silently produce
+  duplicate columns (e.g. `keltner(atr_length=10)` and `atr_length=20` were
+  both `KCL_20_2.0`, differing by up to 0.8). Such a parameter is now
+  appended as `_{name}={value}` when it differs from its default — default
+  calls keep their exact names. Affects `keltner` (`atr_length`), `bbands` /
+  `stddev` / `variance` (`ddof`), `accbands` (`c`), `cci` (`constant`),
+  `kst` (`sma1`–`sma4`, `signal`), `smi` / `klinger_volume_oscillator`
+  (`signal_length`), `cyber_cycle` (`alpha`), `voss_predictive_filter`,
+  `wavelet_denoise` (`level`), `wavelet_variance` (`window`, `wavelet`),
+  `ma_cross` (`mode`), `emd_imf1`, `vwap` (`std`), `trend_channel`
+  (`multiplier`), `candles` (`doji_threshold`, `hammer_ratio`), `divergence`
+  (`osc_length`), `fib_retracement` (`lookback`) and
+  `cross_asset.wavelet_lead_lag`. The `=` keeps names unambiguous for
+  parameters that end in a digit (`sma1=2`, not `sma12`).
+- **A price of exactly 0** produced `±inf` or RuntimeWarnings in 15 log- or
+  return-based indicators (`log_return`, `cumulative_return`, `drawdown`,
+  `realized_skewness`/`kurtosis`, `bipower_variation`,
+  `realized_semivariance`, the Parkinson / Garman-Klass / Rogers-Satchell /
+  Yang-Zhang estimators, `abdi_ranaldo_spread`, `corwin_schultz_spread`,
+  `roll_spread`, `amihud_illiquidity`). A non-positive or non-finite price is
+  now treated as missing, so only the windows containing it are `NaN`.
+  `pvt`, `nvi` and `pvi` likewise treat a zero close as a gap (NVI/PVI used
+  to drop to 0 permanently).
+- **`even_better_sinewave`** returned 2 rows for a 1-bar input; **`ichimoku`**
+  raised on a 2-bar `DatetimeIndex` without a `freq` (now falls back to the
+  documented integer forward index).
+- **Validation gaps**: `ddof` is now validated (integer ≥ 0 and smaller than
+  `length`, regardless of input length); `wavelet_denoise`/`wavelet_variance`
+  reject a non-integer `level` and an unknown `wavelet` up front (the latter
+  used to slip through on inputs shorter than the window); `emd_imf1` rejects
+  `max_iterations=True`; `klinger_volume_oscillator` rejects `fast >= slow`
+  like its siblings. A new registry-wide contract test checks that every
+  numeric and choice parameter of every indicator rejects bad values with a
+  `ValueError` naming the parameter.
+- **`.zta` accessor**: optional OHLCV keyword parameters are now filled from
+  the frame, so `df.zta.supertrend(source="ohlc4")` works.
+
+### Performance
+
+- `markov_regime_switching` is ~130× faster (10k bars: 238 s → 1.9 s),
+  matching the previous output to ≤6e-14 and no longer depending on the
+  platform's BLAS. The test suite went from ~67 s to ~11 s.
+- EMA/Wilder smoothing (ema, rsi, atr, adx, …) ~6× and the Super Smoother
+  ~13× faster at 1M bars, bit-identical. `alma` and `center_of_gravity` are
+  vectorised (up to ~49×); the recursive Ehlers filters, `kama`, `vidya`,
+  `frama`, `laguerre_rsi`, `fisher_transform` and `kalman_filter` are
+  1.6–13× faster, bit-identical or within 5e-14.
+
+### Documentation
+
+- `choppiness_index` no longer claims a hard [0, 100] bound (a gap into a
+  tight window pushes it above 100); `ichimoku` now explicitly warns that
+  `ICS` (Chikou) is look-ahead data.
+- Notes on how `cmo`, `ppo`, `macd`, `trix`, `qqe`, `laguerre_rsi`,
+  `squeeze`, `bbands` (`BBB`), `atr`/`natr`, `chaikin_oscillator`, `obv`,
+  `vwmacd`, `mad`, `drawdown`, `cumulative_return` and `parabolic_sar`
+  differ from TA-Lib / pandas-ta / ta conventions.
+- `wavelet_variance`: verified to equal Percival & Walden's MODWT wavelet
+  variance (an independent implementation of their pyramid algorithm agrees
+  to ~1e-14); the window-must-be-a-multiple-of-`2**level` rule is now
+  correctly attributed to `pywt.swt`, not the MODWT. `ROADMAP.md`'s MODWT
+  entry now gives the real reason a per-bar MODWT band indicator is declined.
+- `BENCHMARKS.md` re-measured for all indicators; `benchmarks/run.py` gains a
+  heavy tier for window-refitting indicators.
+
+### Internal
+
+- `supertrend`/`parabolic_sar` loops split into private kernels (supertrend
+  bit-identical), both with new hand-traced golden tests.
+- Shared `_core` helpers: `param_suffix`, `validate_fast_slow`,
+  `validate_choice`, `validate_wavelet`; nine hand-rolled integer checks now
+  use `validate_length`.
+- CI now enforces 100% statement coverage (`--cov-fail-under=100`).
+
 ## [0.3.7] - 2026-09-23
 
 ### Fixed

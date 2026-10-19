@@ -10,8 +10,11 @@ see each function's own ``References`` section.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from ._core import (
     ArrayLike,
@@ -20,6 +23,7 @@ from ._core import (
     common_index,
     ema_values,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_same_length,
     rolling_max,
@@ -455,6 +459,16 @@ def macd(
     pandas.DataFrame
         Columns ``MACD_{f}_{s}_{sig}``, ``MACDs_{f}_{s}_{sig}``, ``MACDh_{f}_{s}_{sig}``.
 
+    Notes
+    -----
+    Each EMA is seeded with the SMA of its first window (see :func:`ema`), so
+    the MACD line's first value lands on bar ``slow - 1`` and the signal
+    line's on bar ``slow + signal - 2`` — the same convention as
+    pandas-ta's default and TradingView. TA-Lib's ``MACD`` instead withholds
+    every output until bar ``slow + signal - 2`` and seeds its EMAs
+    differently, so the early values differ from this function's (the gap
+    decays with each bar but never reaches exactly zero).
+
     Examples
     --------
     >>> import zeonta
@@ -515,8 +529,9 @@ def cci(
     Returns
     -------
     pandas.Series
-        Named ``CCI_{length}``. Bars where mean deviation is zero (a perfectly
-        flat window) return ``0.0``.
+        Named ``CCI_{length}``, with ``_constant={constant}`` appended when
+        ``constant`` is not the default ``0.015``. Bars where mean deviation
+        is zero (a perfectly flat window) return ``0.0``.
 
     Examples
     --------
@@ -542,7 +557,8 @@ def cci(
     result = np.where(deviation == 0.0, 0.0, result)
     result = np.where(np.isfinite(average), result, np.nan)
 
-    return wrap_series(result, common_index(high, low, close), f"CCI_{length}")
+    name = f"CCI_{length}" + param_suffix(("constant", constant, 0.015))
+    return wrap_series(result, common_index(high, low, close), name)
 
 
 @indicator(
@@ -580,6 +596,12 @@ def cmo(close: ArrayLike, length: int = 14) -> pd.Series:
         Named ``CMO_{length}``, ranging -100 to +100. ``0`` wherever both
         sums are zero (a perfectly flat window), rather than an undefined
         ``0/0``.
+
+    Notes
+    -----
+    This is Chande's own plain-sum formula. TA-Lib's ``CMO`` instead
+    Wilder-smooths the gains and losses (making it exactly ``2 * RSI - 100``),
+    so its values differ substantially from this function's.
 
     Examples
     --------
@@ -895,6 +917,11 @@ def trix(close: ArrayLike, length: int = 15, signal: int = 9) -> pd.DataFrame:
         signal line, an EMA of TRIX itself — the same construction
         :func:`macd`'s signal line uses).
 
+    Notes
+    -----
+    pandas-ta's ``trix`` builds its signal line as an SMA of TRIX rather
+    than an EMA, so the two libraries' ``TRIXs`` columns differ.
+
     Examples
     --------
     >>> import zeonta
@@ -961,6 +988,13 @@ def ppo(close: ArrayLike, fast: int = 12, slow: int = 26, signal: int = 9) -> pd
     -------
     pandas.DataFrame
         Columns ``PPO_{f}_{s}_{sig}``, ``PPOs_{f}_{s}_{sig}``, ``PPOh_{f}_{s}_{sig}``.
+
+    Notes
+    -----
+    Uses EMAs, as StockCharts does. TA-Lib's ``PPO`` with its default
+    ``matype=0`` and pandas-ta's default both use SMAs for the two price
+    averages instead, giving different values; TA-Lib with ``matype=1``
+    (EMA) matches this function.
 
     Examples
     --------
@@ -1259,14 +1293,18 @@ def fisher_transform(high: ArrayLike, low: ArrayLike, length: int = 10) -> pd.Da
     if size > start:
         value1_prev = 0.0
         fish_prev = 0.0
+        # Plain Python floats: per-element numpy scalar ops dominate this loop.
+        price_list = price.tolist()
+        lowest_list = lowest.tolist()
+        span_list = (highest - lowest).tolist()
         for i in range(start, size):
-            span = highest[i] - lowest[i]
-            if not (np.isfinite(price[i]) and np.isfinite(span)):
+            span = span_list[i]
+            if not (math.isfinite(price_list[i]) and math.isfinite(span)):
                 # A gap leaves the recursive state frozen rather than
                 # producing a value from missing data, the same convention
                 # kama() and parabolic_sar() use for their own state.
                 continue
-            position = 0.0 if span == 0.0 else (price[i] - lowest[i]) / span - 0.5
+            position = 0.0 if span == 0.0 else (price_list[i] - lowest_list[i]) / span - 0.5
             value1 = 0.33 * 2.0 * position + 0.67 * value1_prev
             value1 = min(max(value1, -0.999), 0.999)
             fish_value = 0.5 * np.log((1.0 + value1) / (1.0 - value1)) + 0.5 * fish_prev
@@ -1342,16 +1380,19 @@ def center_of_gravity(high: ArrayLike, low: ArrayLike, length: int = 10) -> pd.D
     size = require_same_length(high=high_values, low=low_values)
 
     price = (high_values + low_values) / 2.0
-    weights = np.arange(1, length + 1, dtype="float64")
 
     result = np.full(size, np.nan, dtype="float64")
-    for i in range(length - 1, size):
-        window = price[i - length + 1 : i + 1][::-1]
-        if not np.all(np.isfinite(window)):
-            continue
-        denom = window.sum()
-        if denom != 0.0:
-            result[i] = -np.dot(weights, window) / denom
+    if size >= length:
+        finite = np.isfinite(price)
+        # Each row reversed so column k is Price[t-k] (k=0 is the current bar),
+        # matching the formula's own weight order 1..length.
+        windows = sliding_window_view(np.where(finite, price, 0.0), length)[:, ::-1]
+        weights = np.arange(1, length + 1, dtype="float64")
+        numerator = windows @ weights
+        denominator = windows.sum(axis=1)
+        valid = sliding_window_view(finite, length).all(axis=1) & (denominator != 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result[length - 1 :] = np.where(valid, -numerator / denominator, np.nan)
 
     trigger = _shift(result, 1)
     order = [f"CG_{length}", f"CGs_{length}"]
@@ -1402,6 +1443,10 @@ def laguerre_rsi(close: ArrayLike, gamma: Number = 0.5) -> pd.Series:
 
     Notes
     -----
+    This is Ehlers' own 0 to 1 scale; pandas-ta's ``lrsi`` reports the same
+    reading multiplied by 100 (0 to 100), and its first few warm-up bars
+    differ because it seeds the filter differently.
+
     Because the filter starts from a zero initial state, the first few
     bars are a warm-up transient of the recursion settling down, not a
     meaningful reading — Ehlers' own paper does not specify a fixed
@@ -1431,9 +1476,9 @@ def laguerre_rsi(close: ArrayLike, gamma: Number = 0.5) -> pd.Series:
     result = np.full(size, np.nan, dtype="float64")
     l0 = l1 = l2 = l3 = 0.0
     rsi_value = 0.0
-    for i in range(size):
-        price = values[i]
-        if not np.isfinite(price):
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    for i, price in enumerate(values.tolist()):
+        if not math.isfinite(price):
             # Freeze the filter's state through a gap rather than feeding
             # it missing data, the same convention fisher_transform uses.
             result[i] = rsi_value
@@ -1513,7 +1558,10 @@ def kst(
     -------
     pandas.DataFrame
         Columns ``KST_{roc1}_{roc2}_{roc3}_{roc4}`` and
-        ``KSTs_{roc1}_{roc2}_{roc3}_{roc4}`` (the signal line).
+        ``KSTs_{roc1}_{roc2}_{roc3}_{roc4}`` (the signal line). Any of
+        ``sma1``..``sma4`` or ``signal`` set to a non-default value is
+        appended as ``_{name}={value}``, in that order (e.g.
+        ``KST_10_15_20_30_signal=12``).
 
     Examples
     --------
@@ -1530,18 +1578,15 @@ def kst(
     ----------
     https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/technical-indicators/prings-know-sure-thing-kst
     """
-    for name, value in (
-        ("roc1", roc1),
-        ("roc2", roc2),
-        ("roc3", roc3),
-        ("roc4", roc4),
-        ("sma1", sma1),
-        ("sma2", sma2),
-        ("sma3", sma3),
-        ("sma4", sma4),
-        ("signal", signal),
-    ):
-        validate_length(value, name)
+    roc1 = validate_length(roc1, "roc1")
+    roc2 = validate_length(roc2, "roc2")
+    roc3 = validate_length(roc3, "roc3")
+    roc4 = validate_length(roc4, "roc4")
+    sma1 = validate_length(sma1, "sma1")
+    sma2 = validate_length(sma2, "sma2")
+    sma3 = validate_length(sma3, "sma3")
+    sma4 = validate_length(sma4, "sma4")
+    signal = validate_length(signal, "signal")
 
     values = as_array(close, "close")
     size = values.shape[0]
@@ -1570,7 +1615,13 @@ def kst(
         result = result + weight * component
     signal_line = rolling_mean(result, signal)
 
-    suffix = f"{roc1}_{roc2}_{roc3}_{roc4}"
+    suffix = f"{roc1}_{roc2}_{roc3}_{roc4}" + param_suffix(
+        ("sma1", sma1, 10),
+        ("sma2", sma2, 10),
+        ("sma3", sma3, 10),
+        ("sma4", sma4, 15),
+        ("signal", signal, 9),
+    )
     order = [f"KST_{suffix}", f"KSTs_{suffix}"]
     return wrap_frame(
         dict(zip(order, (result, signal_line), strict=True)),
@@ -1717,7 +1768,9 @@ def smi(
     -------
     pandas.DataFrame
         Columns ``SMI_{length}_{fast}_{slow}`` and
-        ``SMIs_{length}_{fast}_{slow}`` (the signal line).
+        ``SMIs_{length}_{fast}_{slow}`` (the signal line), with
+        ``_signal_length={signal_length}`` appended to both when
+        ``signal_length`` is not the default ``3``.
 
     Examples
     --------
@@ -1761,7 +1814,7 @@ def smi(
     result = np.where(np.isfinite(smoothed_span) & (smoothed_span == 0.0), 0.0, result)
     signal_line = ema_values(result, signal_length)
 
-    suffix = f"{length}_{fast}_{slow}"
+    suffix = f"{length}_{fast}_{slow}" + param_suffix(("signal_length", signal_length, 3))
     order = [f"SMI_{suffix}", f"SMIs_{suffix}"]
     return wrap_frame(
         dict(zip(order, (result, signal_line), strict=True)),
@@ -2030,6 +2083,11 @@ def qqe(
     own source), unlike indicators this library has declined (STC,
     MavilimW) where the recursion itself could not be pinned down.
 
+    Column names do not line up with pandas-ta's: this function's ``QQE``
+    column (the smoothed RSI) corresponds to pandas-ta's ``QQE_..._RSIMA``,
+    and its ``QQEl`` column (the trailing line) to pandas-ta's plain
+    ``QQE_...`` column.
+
     Examples
     --------
     >>> import zeonta
@@ -2120,28 +2178,44 @@ def _streak_values(change: np.ndarray) -> np.ndarray:
     Positive while closes keep rising, negative while they keep falling,
     reset to ``0`` on an unchanged close or a missing bar.
     """
-    size = change.shape[0]
-    streak = np.zeros(size, dtype="float64")
-    for i in range(1, size):
-        move = change[i]
-        if not np.isfinite(move) or move == 0.0:
-            streak[i] = 0.0
+    streak = [0.0] * change.shape[0]
+    previous = 0.0
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    for i, move in enumerate(change.tolist()):
+        if i == 0 or not math.isfinite(move) or move == 0.0:
+            current = 0.0
         elif move > 0.0:
-            streak[i] = streak[i - 1] + 1.0 if streak[i - 1] > 0.0 else 1.0
+            current = previous + 1.0 if previous > 0.0 else 1.0
         else:
-            streak[i] = streak[i - 1] - 1.0 if streak[i - 1] < 0.0 else -1.0
-    return streak
+            current = previous - 1.0 if previous < 0.0 else -1.0
+        streak[i] = current
+        previous = current
+    return np.array(streak, dtype="float64")
 
 
 def _rolling_percent_rank(values: np.ndarray, length: int) -> np.ndarray:
-    """``100 * (count of the last length values <= the newest one) / length``."""
+    """``100 * (count of the previous length values < the current one) / length``.
+
+    The current value is compared against the *length* values before it, not
+    including itself, and only a strictly smaller value counts — TA-Lib's
+    ``CRSI`` and Connors' own definition. ``NaN`` wherever the current value
+    or any of the previous *length* values is missing, so the first result
+    lands on bar ``length`` at the earliest.
+    """
     size = values.shape[0]
     result = np.full(size, np.nan, dtype="float64")
-    for i in range(length - 1, size):
-        window = values[i - length + 1 : i + 1]
-        if not np.all(np.isfinite(window)):
-            continue
-        result[i] = 100.0 * np.count_nonzero(window <= window[-1]) / length
+    if size <= length:
+        return result
+    current = values[length:]
+    valid = np.isfinite(current)
+    count = np.zeros(current.shape[0], dtype="float64")
+    # One vectorised pass per lag keeps memory at O(n) rather than the
+    # O(n * length) a materialised sliding window would need.
+    for lag in range(1, length + 1):
+        previous = values[length - lag : size - lag]
+        valid &= np.isfinite(previous)
+        count += previous < current
+    result[length:] = np.where(valid, 100.0 * count / length, np.nan)
     return result
 
 
@@ -2171,10 +2245,13 @@ def connors_rsi(
     ``RSI(Streak, ...)`` applies the ordinary :func:`rsi` recursion to
     that streak series instead of to price — asking "is the current
     up/down run itself unusually long?" rather than "is price itself
-    overbought?". ``PercentRank(ROC(1), rank_length)`` — the fraction of
-    the last ``rank_length`` one-bar returns that this bar's own return
-    equals or exceeds — adds a third, magnitude-aware read that neither
-    RSI term captures on its own.
+    overbought?". ``PercentRank(ROC(1), rank_length)`` — the percentage of
+    the *previous* ``rank_length`` one-bar returns (not counting this
+    bar's own) that are strictly less than this bar's return — adds a
+    third, magnitude-aware read that neither RSI term captures on its own.
+    Because it needs ``rank_length`` earlier returns before the current
+    one, the first value lands on bar ``rank_length + 1`` (with the
+    default ``rsi_length``/``streak_length``).
 
     Parameters
     ----------
@@ -2193,17 +2270,27 @@ def connors_rsi(
         Named ``CRSI_{rsi_length}_{streak_length}_{rank_length}``, ranging
         0-100 like each of its three components.
 
+    Notes
+    -----
+    The percent-rank term follows TA-Lib's ``CRSI`` and Connors' own
+    definition: the current return is ranked against the previous
+    ``rank_length`` returns only, and ties do not count. Ranking over a
+    window that includes the current bar with ``<=`` would inflate the
+    term, since the current return would always count itself.
+
     Examples
     --------
     >>> import zeonta
     >>> close = [10.0, 10.5, 11.0, 10.8, 11.2, 11.5, 11.3, 11.6, 11.9, 11.7]
     >>> result = zeonta.connors_rsi(close, rsi_length=3, streak_length=2, rank_length=5)
     >>> round(float(result.iloc[-1]), 6)
-    43.606594
+    36.939928
 
     References
     ----------
     https://www.tradingview.com/support/solutions/43000502017-connors-rsi-crsi/
+
+    https://ta-lib.org/functions/crsi.html
     """
     rsi_length = validate_length(rsi_length, "rsi_length")
     streak_length = validate_length(streak_length, "streak_length")
@@ -2292,22 +2379,24 @@ def _two_pole_highpass_values(values: np.ndarray, period: int) -> np.ndarray:
     """
     size = values.shape[0]
     angle = 2.0 * np.pi / period
-    alpha1 = (np.cos(angle) + np.sin(angle) - 1.0) / np.cos(angle)
+    alpha1 = float((np.cos(angle) + np.sin(angle) - 1.0) / np.cos(angle))
     c0 = (1.0 - alpha1 / 2.0) ** 2
     a1 = 2.0 * (1.0 - alpha1)
     a2 = -((1.0 - alpha1) ** 2)
 
-    result = np.zeros(size, dtype="float64")
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    v = values.tolist()
+    result = [0.0] * size
+    isfinite = math.isfinite
     for i in range(period, size):
-        window = values[i - 2 : i + 1]
-        previous = result[i - 2 : i]
-        if not np.all(np.isfinite(window)) or not np.all(np.isfinite(previous)):
-            result[i] = result[i - 1]  # freeze through a gap rather than propagate NaN
+        r1, r2 = result[i - 1], result[i - 2]
+        if not (isfinite(v[i]) and isfinite(v[i - 1]) and isfinite(v[i - 2])) or not (
+            isfinite(r1) and isfinite(r2)
+        ):
+            result[i] = r1  # freeze through a gap rather than propagate NaN
             continue
-        result[i] = c0 * (values[i] - 2.0 * values[i - 1] + values[i - 2]) + (
-            a1 * result[i - 1] + a2 * result[i - 2]
-        )
-    return result
+        result[i] = c0 * (v[i] - 2.0 * v[i - 1] + v[i - 2]) + (a1 * r1 + a2 * r2)
+    return np.array(result, dtype="float64")
 
 
 @indicator(
@@ -2433,20 +2522,25 @@ def even_better_sinewave(close: ArrayLike, hp_length: int = 40, lp_length: int =
     size = values.shape[0]
 
     angle = 2.0 * np.pi / hp_length
-    alpha1 = (1.0 - np.sin(angle)) / np.cos(angle)
-    high_passed = np.zeros(size, dtype="float64")
+    alpha1 = float((1.0 - np.sin(angle)) / np.cos(angle))
+    hp_list = [0.0] * size
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    price_list = values.tolist()
     for i in range(1, size):
-        pair = values[i - 1 : i + 1]
-        if not np.all(np.isfinite(pair)) or not np.isfinite(high_passed[i - 1]):
-            high_passed[i] = high_passed[i - 1]
+        previous_price, price = price_list[i - 1], price_list[i]
+        if not (
+            math.isfinite(previous_price) and math.isfinite(price) and math.isfinite(hp_list[i - 1])
+        ):
+            hp_list[i] = hp_list[i - 1]
             continue
-        high_passed[i] = (
-            0.5 * (1.0 + alpha1) * (values[i] - values[i - 1]) + alpha1 * high_passed[i - 1]
-        )
+        hp_list[i] = 0.5 * (1.0 + alpha1) * (price - previous_price) + alpha1 * hp_list[i - 1]
+    high_passed = np.array(hp_list, dtype="float64")
 
     filt = super_smoother_values(high_passed, lp_length)
-    filt_1 = np.concatenate(([np.nan], filt[:-1]))
-    filt_2 = np.concatenate(([np.nan, np.nan], filt[:-2]))
+    # _shift (rather than concatenating a NaN prefix onto filt[:-k]) keeps
+    # the output exactly as long as the input for 1- and 2-bar inputs too.
+    filt_1 = _shift(filt, 1)
+    filt_2 = _shift(filt, 2)
 
     wave = (filt + filt_1 + filt_2) / 3.0
     power = (filt**2 + filt_1**2 + filt_2**2) / 3.0
@@ -2496,7 +2590,8 @@ def cyber_cycle(high: ArrayLike, low: ArrayLike, alpha: Number = 0.07) -> pd.Dat
     pandas.DataFrame
         ``CYBERCYCLE`` and its own one-bar-delayed trigger line
         ``CYBERCYCLEt`` — the same pattern :func:`fisher_transform` and
-        :func:`center_of_gravity` use.
+        :func:`center_of_gravity` use. A non-default ``alpha`` is appended
+        to both names as ``_alpha={alpha}`` (e.g. ``CYBERCYCLE_alpha=0.1``).
 
     Examples
     --------
@@ -2518,36 +2613,42 @@ def cyber_cycle(high: ArrayLike, low: ArrayLike, alpha: Number = 0.07) -> pd.Dat
     high_values = as_array(high, "high")
     low_values = as_array(low, "low")
     size = require_same_length(high=high_values, low=low_values)
-    price = (high_values + low_values) / 2.0
+    price = ((high_values + low_values) / 2.0).tolist()
 
-    smooth = np.full(size, np.nan, dtype="float64")
-    cycle = np.zeros(size, dtype="float64")
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    isfinite = math.isfinite
+    gain = (1.0 - 0.5 * alpha) ** 2
+    feedback1 = 2.0 * (1.0 - alpha)
+    feedback2 = (1.0 - alpha) ** 2
+    smooth = [math.nan] * size
+    cycle = [0.0] * size
     for i in range(size):
+        p0 = price[i]
         if i >= 3:
-            window = price[i - 3 : i + 1]
-            if np.all(np.isfinite(window)):
-                smooth[i] = (window[3] + 2.0 * window[2] + 2.0 * window[1] + window[0]) / 6.0
-        elif np.isfinite(price[i]):
-            smooth[i] = price[i]
+            p1, p2, p3 = price[i - 1], price[i - 2], price[i - 3]
+            if isfinite(p0) and isfinite(p1) and isfinite(p2) and isfinite(p3):
+                smooth[i] = (p0 + 2.0 * p1 + 2.0 * p2 + p3) / 6.0
+        elif isfinite(p0):
+            smooth[i] = p0
 
         if i < 7:
-            if i >= 2 and np.all(np.isfinite(price[i - 2 : i + 1])):
-                cycle[i] = (price[i] - 2.0 * price[i - 1] + price[i - 2]) / 4.0
+            if i >= 2 and isfinite(p0) and isfinite(price[i - 1]) and isfinite(price[i - 2]):
+                cycle[i] = (p0 - 2.0 * price[i - 1] + price[i - 2]) / 4.0
             continue
 
-        window_s = smooth[i - 2 : i + 1]
-        previous_c = cycle[i - 2 : i]
-        if not np.all(np.isfinite(window_s)) or not np.all(np.isfinite(previous_c)):
-            cycle[i] = cycle[i - 1]
+        s0, s1, s2 = smooth[i], smooth[i - 1], smooth[i - 2]
+        c1, c2 = cycle[i - 1], cycle[i - 2]
+        if not (isfinite(s0) and isfinite(s1) and isfinite(s2) and isfinite(c1) and isfinite(c2)):
+            cycle[i] = c1
             continue
-        cycle[i] = (1.0 - 0.5 * alpha) ** 2 * (window_s[2] - 2.0 * window_s[1] + window_s[0]) + (
-            2.0 * (1.0 - alpha) * cycle[i - 1] - (1.0 - alpha) ** 2 * cycle[i - 2]
-        )
+        cycle[i] = gain * (s0 - 2.0 * s1 + s2) + (feedback1 * c1 - feedback2 * c2)
 
-    trigger = np.concatenate(([np.nan], cycle[:-1]))
-    order = ["CYBERCYCLE", "CYBERCYCLEt"]
+    cycle_values = np.array(cycle, dtype="float64")
+    trigger = _shift(cycle_values, 1)
+    suffix = param_suffix(("alpha", alpha, 0.07))
+    order = [f"CYBERCYCLE{suffix}", f"CYBERCYCLEt{suffix}"]
     return wrap_frame(
-        dict(zip(order, (cycle, trigger), strict=True)),
+        dict(zip(order, (cycle_values, trigger), strict=True)),
         common_index(high, low),
         order=order,
         roles={"line": order[0], "trigger": order[1]},
@@ -2602,6 +2703,9 @@ def voss_predictive_filter(
         ``VOSSFILT`` (the band-limited input) and ``VOSS`` (the
         predictive line) — plotted together, a ``VOSS``/``VOSSFILT``
         crossover at a peak or valley is Ehlers' own suggested signal.
+        Any of ``period``, ``predict`` or ``bandwidth`` set to a
+        non-default value is appended to both names as ``_{name}={value}``,
+        in that order (e.g. ``VOSS_period=30_predict=2``).
 
     Examples
     --------
@@ -2624,40 +2728,38 @@ def voss_predictive_filter(
     size = values.shape[0]
 
     order = 3 * predict
-    f1 = np.cos(2.0 * np.pi / period)
-    g1 = np.cos(bandwidth * 2.0 * np.pi / period)
-    s1 = 1.0 / g1 - np.sqrt(1.0 / (g1 * g1) - 1.0)
+    f1 = float(np.cos(2.0 * np.pi / period))
+    g1 = float(np.cos(bandwidth * 2.0 * np.pi / period))
+    s1 = float(1.0 / g1 - np.sqrt(1.0 / (g1 * g1) - 1.0))
 
-    filt = np.zeros(size, dtype="float64")
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    isfinite = math.isfinite
+    v = values.tolist()
+    filt_list = [0.0] * size
     warmup = 5  # Ehlers' own literal "CurrentBar <= 5" bootstrap bar count
-    for i in range(size):
-        if i < warmup or i < 2:
+    for i in range(warmup, size):
+        f_1, f_2 = filt_list[i - 1], filt_list[i - 2]
+        if not (isfinite(v[i]) and isfinite(v[i - 2]) and isfinite(f_1) and isfinite(f_2)):
+            filt_list[i] = f_1
             continue
-        pair = (values[i], values[i - 2])
-        if (
-            not np.all(np.isfinite(pair))
-            or not np.isfinite(filt[i - 1])
-            or not np.isfinite(filt[i - 2])
-        ):
-            filt[i] = filt[i - 1]
-            continue
-        filt[i] = (
-            0.5 * (1.0 - s1) * (values[i] - values[i - 2])
-            + f1 * (1.0 + s1) * filt[i - 1]
-            - s1 * filt[i - 2]
-        )
+        filt_list[i] = 0.5 * (1.0 - s1) * (v[i] - v[i - 2]) + f1 * (1.0 + s1) * f_1 - s1 * f_2
+    filt = np.array(filt_list, dtype="float64")
 
-    voss = np.zeros(size, dtype="float64")
+    # Bars before the start of the series count as 0 in the predictor's sum;
+    # padding the front with `order` zeros lets every bar read its lags as
+    # one contiguous slice: padded[i : i + order] == Voss[i-order .. i-1].
+    padded = np.zeros(size + order, dtype="float64")
     weights = np.array([(count + 1.0) / order for count in range(order)])
-    for i in range(size):
-        if i < warmup:
-            continue
-        lag_indices = [i - (order - count) for count in range(order)]
-        lags = np.array([voss[idx] if idx >= 0 else 0.0 for idx in lag_indices])
-        sum_c = float(np.dot(weights, lags))
-        voss[i] = ((3.0 + order) / 2.0) * filt[i] - sum_c
+    gain = (3.0 + order) / 2.0
+    for i in range(warmup, size):
+        sum_c = float(np.dot(weights, padded[i : i + order]))
+        padded[i + order] = gain * filt[i] - sum_c
+    voss = padded[order:]
 
-    order_cols = ["VOSSFILT", "VOSS"]
+    suffix = param_suffix(
+        ("period", period, 20), ("predict", predict, 3), ("bandwidth", bandwidth, 0.25)
+    )
+    order_cols = [f"VOSSFILT{suffix}", f"VOSS{suffix}"]
     return wrap_frame(
         dict(zip(order_cols, (filt, voss), strict=True)),
         common_index(close),
@@ -2728,29 +2830,30 @@ def reflex_trendflex(close: ArrayLike, length: int = 20) -> pd.DataFrame:
 
     reflex_sum = np.full(size, np.nan, dtype="float64")
     trendflex_sum = np.full(size, np.nan, dtype="float64")
-    for i in range(length, size):
-        window = filt[i - length : i + 1]
-        if not np.all(np.isfinite(window)):
-            continue
-        current = window[-1]
-        slope = (window[0] - current) / length
+    if size > length:
+        # One row per bar i >= length: windows[r] == Filt[i-length .. i].
+        windows = sliding_window_view(filt, length + 1)
+        valid = sliding_window_view(np.isfinite(filt), length + 1).all(axis=1)
+        current = windows[:, -1:]
+        slope = (windows[:, :1] - current) / length
         counts = np.arange(1, length + 1)
-        lagged = window[-1 - counts]  # Filt[i - count], count = 1..length
-        reflex_sum[i] = float(np.mean((current + counts * slope) - lagged))
-        trendflex_sum[i] = float(np.mean(current - lagged))
+        lagged = windows[:, length - 1 :: -1]  # Filt[i - count], count = 1..length
+        with np.errstate(invalid="ignore"):
+            reflex_rows = ((current + counts * slope) - lagged).mean(axis=1)
+            trendflex_rows = (current - lagged).mean(axis=1)
+        reflex_sum[length:] = np.where(valid, reflex_rows, np.nan)
+        trendflex_sum[length:] = np.where(valid, trendflex_rows, np.nan)
 
     def normalize(sums: np.ndarray) -> np.ndarray:
-        ms = np.full(size, np.nan, dtype="float64")
-        result = np.full(size, np.nan, dtype="float64")
+        result = [math.nan] * size
         previous_ms = 0.0
-        for i in range(size):
-            value = sums[i]
-            if not np.isfinite(value):
+        # Plain Python floats: per-element numpy scalar ops dominate this loop.
+        for i, value in enumerate(sums.tolist()):
+            if not math.isfinite(value):
                 continue
             previous_ms = 0.04 * value * value + 0.96 * previous_ms
-            ms[i] = previous_ms
-            result[i] = value / np.sqrt(ms[i]) if ms[i] != 0.0 else 0.0
-        return result
+            result[i] = value / math.sqrt(previous_ms) if previous_ms != 0.0 else 0.0
+        return np.array(result, dtype="float64")
 
     reflex = normalize(reflex_sum)
     trendflex = normalize(trendflex_sum)

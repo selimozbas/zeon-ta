@@ -52,3 +52,35 @@ def test_accessor_is_discoverable(ohlcv: pd.DataFrame) -> None:
 
 def test_accessor_carries_the_function_docstring(ohlcv: pd.DataFrame) -> None:
     assert ohlcv.zta.rsi.__doc__ == zeonta.rsi.__doc__
+
+
+def test_accessor_fills_an_optional_ohlcv_keyword_from_the_frame(ohlcv: pd.DataFrame) -> None:
+    direct = zeonta.supertrend(
+        ohlcv["high"], ohlcv["low"], ohlcv["close"], source="ohlc4", open=ohlcv["open"]
+    )
+    pd.testing.assert_frame_equal(ohlcv.zta.supertrend(source="ohlc4"), direct)
+    upper = ohlcv.rename(columns=str.upper)
+    pd.testing.assert_frame_equal(upper.zta.supertrend(source="ohlc4"), direct, check_names=False)
+
+
+def test_accessor_lets_an_explicit_ohlcv_keyword_win(ohlcv: pd.DataFrame) -> None:
+    shifted_open = ohlcv["open"] + 1.0
+    expected = zeonta.supertrend(
+        ohlcv["high"], ohlcv["low"], ohlcv["close"], source="ohlc4", open=shifted_open
+    )
+    by_keyword = ohlcv.zta.supertrend(source="ohlc4", open=shifted_open)
+    by_position = ohlcv.zta.supertrend(10, 3.0, "ohlc4", shifted_open)
+    pd.testing.assert_frame_equal(by_keyword, expected)
+    pd.testing.assert_frame_equal(by_position, expected)
+
+
+def test_accessor_leaves_an_optional_ohlcv_keyword_unset_without_a_column(
+    ohlcv: pd.DataFrame,
+) -> None:
+    no_open = ohlcv.drop(columns="open")
+    pd.testing.assert_frame_equal(
+        no_open.zta.supertrend(),
+        zeonta.supertrend(ohlcv["high"], ohlcv["low"], ohlcv["close"]),
+    )
+    with pytest.raises(ValueError, match="'open' is required"):
+        no_open.zta.supertrend(source="ohlc4")

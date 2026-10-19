@@ -352,6 +352,32 @@ def test_negative_volume_is_rejected(spec: IndicatorSpec, ohlcv: pd.DataFrame) -
         call_spec(spec, negative)
 
 
+#: Values every integer / float parameter must reject — a string that merely
+#: looks numeric, a bool (an ``int`` subclass, so easy to let through), and
+#: non-finite or fractional numbers where they make no sense.
+_BAD_INT_VALUES = ("14", True, 2.5, float("nan"))
+_BAD_FLOAT_VALUES = ("2.0", True, float("nan"), float("inf"))
+
+
+def test_invalid_parameters_are_rejected_by_name(spec: IndicatorSpec, ohlcv: pd.DataFrame) -> None:
+    """Every numeric or choice parameter of every indicator rejects a bad value
+    with a ``ValueError`` that names the parameter — not a silent pass, and not
+    a raw ``TypeError`` from deep inside the computation."""
+    frame = ohlcv.iloc[:120]
+    for name, default in spec.params.items():
+        if isinstance(default, bool) or default is None or isinstance(default, (tuple, list)):
+            continue
+        if isinstance(default, str):
+            bad_values: tuple[object, ...] = ("not-a-valid-choice",)
+        elif isinstance(default, int):
+            bad_values = _BAD_INT_VALUES
+        else:
+            bad_values = _BAD_FLOAT_VALUES
+        for value in bad_values:
+            with pytest.raises(ValueError, match=f"'{name}'"):
+                call_spec(spec, frame, **{name: value})
+
+
 def test_list_indicators_matches_registry() -> None:
     table = zeonta.list_indicators()
     assert list(table["name"]) == [spec.name for spec in iter_specs()]

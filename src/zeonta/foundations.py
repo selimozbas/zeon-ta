@@ -16,6 +16,7 @@ from ._core import (
     as_array,
     common_index,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_non_negative,
     require_same_length,
@@ -109,7 +110,10 @@ def candles(
         ``CDLDIR`` — ``1.0`` bullish, ``-1.0`` bearish, ``0.0`` flat;
         ``CDLDOJI`` — ``1.0`` when the body is negligible;
         ``CDLENG`` — ``1.0`` bullish engulfing, ``-1.0`` bearish engulfing;
-        ``CDLHAM`` — ``1.0`` hammer, ``-1.0`` shooting star.
+        ``CDLHAM`` — ``1.0`` hammer, ``-1.0`` shooting star. A non-default
+        ``doji_threshold`` / ``hammer_ratio`` appends ``_doji_threshold={value}``
+        / ``_hammer_ratio={value}`` to every column name (e.g.
+        ``CDLDOJI_doji_threshold=0.2``).
 
     Notes
     -----
@@ -174,15 +178,20 @@ def candles(
     star = significant & (upper_wick >= ratio * body) & (lower_wick <= body)
     hammer[star] = -1.0
 
+    # Non-default thresholds are named so they can't collide with the defaults.
+    suffix = param_suffix(("doji_threshold", threshold, 0.1), ("hammer_ratio", ratio, 2.0))
     order = [
-        "CDLBODY",
-        "CDLUPPER",
-        "CDLLOWER",
-        "CDLRANGE",
-        "CDLDIR",
-        "CDLDOJI",
-        "CDLENG",
-        "CDLHAM",
+        f"{name}{suffix}"
+        for name in (
+            "CDLBODY",
+            "CDLUPPER",
+            "CDLLOWER",
+            "CDLRANGE",
+            "CDLDIR",
+            "CDLDOJI",
+            "CDLENG",
+            "CDLHAM",
+        )
     ]
     columns = (body, upper_wick, lower_wick, total_range, direction, doji, engulfing, hammer)
     return wrap_frame(
@@ -294,6 +303,9 @@ def support_resistance(
     )
 
 
+# Exported but deliberately not @indicator-registered: it returns one row per
+# price level (a variable number of rows), not one row per input bar, so it
+# can't satisfy the registry's aligned-output contract (or the .zta accessor).
 def sr_levels(
     high: ArrayLike,
     low: ArrayLike,
@@ -412,7 +424,9 @@ def trend_channel(
     pandas.DataFrame
         ``LRCM_{length}`` — the regression value at the current bar;
         ``LRCU_...`` / ``LRCL_...`` — the channel bands;
-        ``LRCSLOPE_...`` — slope per bar, positive in an uptrend.
+        ``LRCSLOPE_...`` — slope per bar, positive in an uptrend. A
+        non-default ``multiplier`` appends ``_multiplier={multiplier}`` (e.g.
+        ``LRCU_100_multiplier=3.0``).
 
     Examples
     --------
@@ -432,7 +446,9 @@ def trend_channel(
     # would inflate the channel exactly when price is behaving most predictably.
     deviation = fit.residual_std
 
-    order = [f"LRCM_{length}", f"LRCU_{length}", f"LRCL_{length}", f"LRCSLOPE_{length}"]
+    # Non-default band width is named so it can't collide with the default.
+    suffix = f"{length}" + param_suffix(("multiplier", factor, 2.0))
+    order = [f"LRCM_{suffix}", f"LRCU_{suffix}", f"LRCL_{suffix}", f"LRCSLOPE_{suffix}"]
     columns = (endpoint, endpoint + factor * deviation, endpoint - factor * deviation, slope)
     return wrap_frame(
         dict(zip(order, columns, strict=True)),

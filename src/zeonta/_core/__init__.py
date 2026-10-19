@@ -1,5 +1,6 @@
 """Internal building blocks. Not part of the public API — contents may change."""
 
+from .naming import param_suffix
 from .registry import OHLCV_FIELDS, IndicatorSpec, get_spec, indicator, iter_specs
 from .rolling import (
     LinregResult,
@@ -21,8 +22,11 @@ from .validation import (
     require_non_negative,
     require_same_length,
     resolve_role,
+    validate_choice,
+    validate_fast_slow,
     validate_length,
     validate_multiplier,
+    validate_wavelet,
     wrap_frame,
     wrap_series,
 )
@@ -40,6 +44,7 @@ __all__ = [
     "get_spec",
     "indicator",
     "iter_specs",
+    "param_suffix",
     "require_aligned_index",
     "require_non_negative",
     "require_same_length",
@@ -53,8 +58,11 @@ __all__ = [
     "rolling_sum",
     "rolling_wma",
     "super_smoother_values",
+    "validate_choice",
+    "validate_fast_slow",
     "validate_length",
     "validate_multiplier",
+    "validate_wavelet",
     "wilder_values",
     "wrap_frame",
     "wrap_series",

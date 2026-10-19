@@ -4,6 +4,8 @@ own rolling .skew()/.kurt() for the two indicators built to match them exactly.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -280,3 +282,187 @@ def test_cdar_rejects_length_below_two() -> None:
 def test_cdar_rejects_alpha_outside_zero_one() -> None:
     with pytest.raises(ValueError, match="'alpha' must satisfy 0 < alpha < 1"):
         zeonta.cdar([1.0, 2.0, 3.0], length=2, alpha=1.0)
+
+
+# --- output-name collisions: a value-affecting ddof must reach the name ------
+
+
+@pytest.mark.parametrize(("func_name", "base"), [("stddev", "STDDEV"), ("variance", "VAR")])
+def test_ddof_is_appended_to_the_name_only_when_non_default(func_name: str, base: str) -> None:
+    func = getattr(zeonta, func_name)
+    close = [1.0, 2.0, 4.0, 3.0, 5.0]
+    default = func(close, length=4)
+    explicit_default = func(close, length=4, ddof=0)
+    sample = func(close, length=4, ddof=1)
+    assert default.name == explicit_default.name == f"{base}_4"
+    assert sample.name == f"{base}_4_ddof=1"
+    # The values really differ, so a shared name would have been a silent collision.
+    assert sample.iloc[-1] > default.iloc[-1]
+    combined = pd.concat([default, sample], axis=1)
+    assert not combined.columns.duplicated().any()
+
+
+@pytest.mark.parametrize("func_name", ["stddev", "variance", "bbands"])
+@pytest.mark.parametrize("bad_ddof", [-1, 2.5, float("nan"), True])
+def test_ddof_must_be_a_non_negative_integer(func_name: str, bad_ddof: object) -> None:
+    with pytest.raises(ValueError, match="'ddof' must be"):
+        getattr(zeonta, func_name)([1.0, 2.0, 3.0, 4.0, 5.0], length=4, ddof=bad_ddof)
+
+
+@pytest.mark.parametrize("func_name", ["stddev", "variance", "bbands"])
+def test_ddof_not_below_length_is_rejected_even_on_a_short_input(func_name: str) -> None:
+    """ddof >= length leaves no degrees of freedom. rolling_std already raised
+    for it, but only once the input filled a window — a short input used to
+    return all-NaN silently instead."""
+    with pytest.raises(ValueError, match="greater than ddof=4"):
+        getattr(zeonta, func_name)([1.0, 2.0], length=4, ddof=4)
+    with pytest.raises(ValueError, match="greater than ddof=4"):
+        getattr(zeonta, func_name)([1.0] * 10, length=4, ddof=4)
+
+
+def test_ddof_accepts_a_numpy_integer() -> None:
+    result = zeonta.stddev([1.0, 2.0, 3.0, 4.0], length=4, ddof=np.int64(1))
+    assert result.name == "STDDEV_4_ddof=1"
+
+
+# --- a price of exactly 0 must be NaN, not inf, and must not linger -----------
+
+_N, _ZERO = 40, 15
+_CLOSE = 100.0 + 3.0 * np.sin(np.arange(_N) * 0.9) + 0.1 * np.arange(_N)
+_OPEN = _CLOSE + 0.5 * np.cos(np.arange(_N) * 1.3)
+_HIGH = np.maximum(_OPEN, _CLOSE) + 1.0
+_LOW = np.minimum(_OPEN, _CLOSE) - 1.0
+_VOLUME = 1000.0 + 200.0 * (np.arange(_N) % 3)
+
+
+def _zeroed(values: np.ndarray) -> np.ndarray:
+    out = values.copy()
+    out[_ZERO] = 0.0
+    return out
+
+
+def _first_column(result: pd.Series | pd.DataFrame) -> np.ndarray:
+    frame = result.to_frame() if isinstance(result, pd.Series) else result
+    column: np.ndarray = frame.iloc[:, 0].to_numpy()
+    return column
+
+
+# name -> (call(open, high, low, close), input that gets the zero,
+#          bars after the zero bar until values are back to the clean ones)
+_ZERO_PRICE_CASES = {
+    "log_return": (lambda o, h, lo, c: zeonta.log_return(c), "close", 2),
+    "cumulative_return": (lambda o, h, lo, c: zeonta.cumulative_return(c), "close", 1),
+    "drawdown": (lambda o, h, lo, c: zeonta.drawdown(c), "close", 1),
+    "realized_skewness": (lambda o, h, lo, c: zeonta.realized_skewness(c, length=5), "close", 6),
+    "realized_kurtosis": (lambda o, h, lo, c: zeonta.realized_kurtosis(c, length=5), "close", 6),
+    "bipower_variation": (lambda o, h, lo, c: zeonta.bipower_variation(c, window=5), "close", 6),
+    "realized_semivariance": (
+        lambda o, h, lo, c: zeonta.realized_semivariance(c, length=5),
+        "close",
+        6,
+    ),
+    "roll_spread": (lambda o, h, lo, c: zeonta.roll_spread(c, length=6), "close", 6),
+    "amihud_illiquidity": (
+        lambda o, h, lo, c: zeonta.amihud_illiquidity(c, _VOLUME, length=5),
+        "close",
+        6,
+    ),
+    "parkinson_volatility": (
+        lambda o, h, lo, c: zeonta.parkinson_volatility(h, lo, length=5),
+        "low",
+        5,
+    ),
+    "garman_klass_volatility": (
+        lambda o, h, lo, c: zeonta.garman_klass_volatility(o, h, lo, c, length=5),
+        "low",
+        5,
+    ),
+    "rogers_satchell_volatility": (
+        lambda o, h, lo, c: zeonta.rogers_satchell_volatility(o, h, lo, c, length=5),
+        "low",
+        5,
+    ),
+    "yang_zhang_volatility": (
+        lambda o, h, lo, c: zeonta.yang_zhang_volatility(o, h, lo, c, length=5),
+        "close",
+        6,
+    ),
+    "abdi_ranaldo_spread": (lambda o, h, lo, c: zeonta.abdi_ranaldo_spread(h, lo, c), "low", 2),
+    "corwin_schultz_spread": (lambda o, h, lo, c: zeonta.corwin_schultz_spread(h, lo), "low", 2),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_ZERO_PRICE_CASES))
+def test_a_zero_price_is_nan_not_inf_and_recovers_once_it_leaves_the_window(case: str) -> None:
+    """[..., 0, ...] used to produce ±inf (log_return gave [nan, -inf, inf]) or
+    an inf-minus-inf RuntimeWarning, depending on the function. A non-positive
+    price must instead behave like a missing bar: NaN where it is used, no
+    warning, and the exact clean values back once it has left the window."""
+    call, field, recover_after = _ZERO_PRICE_CASES[case]
+    inputs = {"open": _OPEN, "high": _HIGH, "low": _LOW, "close": _CLOSE}
+    clean = _first_column(call(inputs["open"], inputs["high"], inputs["low"], inputs["close"]))
+    inputs[field] = _zeroed(inputs[field])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = call(inputs["open"], inputs["high"], inputs["low"], inputs["close"])
+    values = _first_column(result)
+
+    assert not np.isinf(values).any()
+    assert np.isnan(values[_ZERO])
+    recovered = _ZERO + recover_after
+    np.testing.assert_allclose(values[recovered:], clean[recovered:], equal_nan=True)
+    assert np.isfinite(values[recovered:]).any()
+
+
+def test_log_return_across_a_zero_price_is_nan_not_inf() -> None:
+    result = zeonta.log_return([100.0, 0.0, 100.0, 110.0])
+    np.testing.assert_allclose(
+        result.to_numpy(), [np.nan, np.nan, np.nan, np.log(1.1)], equal_nan=True
+    )
+
+
+def _pvt_step(values: np.ndarray) -> np.ndarray:
+    return np.diff(values)
+
+
+def _index_step(values: np.ndarray) -> np.ndarray:
+    return values[1:] / values[:-1]
+
+
+@pytest.mark.parametrize(
+    ("func_name", "step"), [("pvt", _pvt_step), ("nvi", _index_step), ("pvi", _index_step)]
+)
+def test_running_volume_totals_treat_a_zero_close_as_a_gap(func_name: str, step: object) -> None:
+    """A zero close used to make PVT book a -100% move into it (and drop the move
+    out of it), and pinned NVI/PVI at 0 forever after. It is now a gap: neither
+    the move into nor out of it contributes, and later moves resume normally."""
+    func = getattr(zeonta, func_name)
+    # Alternating volume so both indices keep moving, phased so that the zero
+    # bar itself is one where this index moves (volume falls there for NVI,
+    # rises for PVI) — the case that used to drive the index to 0 for good.
+    quiet, busy = (1500.0, 1000.0) if func_name == "nvi" else (1000.0, 1500.0)
+    volume = np.where(np.arange(_N) % 2 == _ZERO % 2, busy, quiet)
+    clean = func(_CLOSE, volume).to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = func(_zeroed(_CLOSE), volume).to_numpy()
+    assert np.isfinite(result).all()
+    assert result[_ZERO] == result[_ZERO - 1]
+    assert result[_ZERO + 1] == result[_ZERO]
+    assert callable(step)
+    np.testing.assert_allclose(step(result)[_ZERO + 1 :], step(clean)[_ZERO + 1 :])
+    assert result[-1] != 0.0
+
+
+def test_cumulative_return_with_a_non_positive_anchor_is_all_nan_not_inf() -> None:
+    result = zeonta.cumulative_return([0.0, 100.0, 110.0])
+    assert result.isna().all()
+
+
+def test_drawdown_treats_non_positive_prices_as_missing() -> None:
+    """A zero or negative price is not a real price; it must not set the peak or
+    produce a positive "drawdown", and later bars recover."""
+    result = zeonta.drawdown([10.0, 0.0, -5.0, 8.0, 12.0, 9.0])
+    np.testing.assert_allclose(
+        result.to_numpy(), [0.0, np.nan, np.nan, -20.0, 0.0, -25.0], equal_nan=True
+    )

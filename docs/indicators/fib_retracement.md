@@ -51,15 +51,21 @@ df = pd.read_csv('tests/data/ohlcv.csv', parse_dates=['date']).set_index('date')
 ```
 
 ```python
-zeonta.fib_retracement(df['high'], df['low'], lookback=60)[['FIB_0', 'FIB_0.382', 'FIB_0.618', 'FIB_1', 'FIBDIR']].tail(3)
+zeonta.fib_retracement(df['high'], df['low'], lookback=60)[['FIB_0_lookback=60', 'FIB_0.382_lookback=60', 'FIB_0.618_lookback=60', 'FIB_1_lookback=60', 'FIBDIR_lookback=60']].tail(3)
 ```
 
 ```text
-              FIB_0  FIB_0.382  FIB_0.618    FIB_1  FIBDIR
-date                                                      
-2024-10-25  88.9268  90.835769  92.015131  93.9241    -1.0
-2024-10-26  88.9268  90.835769  92.015131  93.9241    -1.0
-2024-10-27  88.0724  90.307749  91.688751  93.9241    -1.0
+            FIB_0_lookback=60  FIB_0.382_lookback=60  FIB_0.618_lookback=60  FIB_1_lookback=60  \
+date                                                                                             
+2024-10-25            88.9268              90.835769              92.015131            93.9241   
+2024-10-26            88.9268              90.835769              92.015131            93.9241   
+2024-10-27            88.0724              90.307749              91.688751            93.9241   
+
+            FIBDIR_lookback=60  
+date                            
+2024-10-25                -1.0  
+2024-10-26                -1.0  
+2024-10-27                -1.0  
 ```
 
 **Accessor form:** `df.zta.fib_retracement(...)`

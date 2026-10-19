@@ -661,7 +661,13 @@ CONTENT: dict[str, Doc] = {
         ),
         "example": [
             lambda df: zeonta.fib_retracement(df["high"], df["low"], lookback=60)[
-                ["FIB_0", "FIB_0.382", "FIB_0.618", "FIB_1", "FIBDIR"]
+                [
+                    "FIB_0_lookback=60",
+                    "FIB_0.382_lookback=60",
+                    "FIB_0.618_lookback=60",
+                    "FIB_1_lookback=60",
+                    "FIBDIR_lookback=60",
+                ]
             ].tail(3),
         ],
     },
@@ -1924,8 +1930,9 @@ CONTENT: dict[str, Doc] = {
             "coefficient in the window) rather than Percival & Walden's *unbiased* one "
             "(which excludes boundary-affected coefficients) — simpler and always defined "
             "for any window/level pair, at the cost of a small bias the academic literature "
-            "documents. `window` must be an exact multiple of `2**level`, a hard MODWT "
-            "requirement, not a tunable default. And like `wavelet_denoise`, every bar "
+            "documents. `window` must be an exact multiple of `2**level` — a limitation "
+            "of PyWavelets' `swt`, which this uses, not of the MODWT itself (which is "
+            "defined for any length). And like `wavelet_denoise`, every bar "
             "re-runs its own decomposition rather than one pass over the whole series — "
             "measure it on your own data before a large history (see `BENCHMARKS.md`)."
         ),

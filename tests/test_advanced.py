@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
 
 import zeonta
+from zeonta import advanced
 
 
 def test_vwap_equals_the_volume_weighted_mean_of_typical_price() -> None:
@@ -88,26 +91,35 @@ def test_vwap_rejects_negative_volume(ohlcv: pd.DataFrame) -> None:
 def test_fib_levels_sit_between_the_swing_extremes() -> None:
     out = zeonta.fib_retracement([1, 2, 3, 4, 5], [0, 1, 2, 3, 4], lookback=5)
     last = out.iloc[-1]
-    assert last["FIBDIR"] == 1.0
+    assert last["FIBDIR_lookback=5"] == 1.0
     # Up-swing: high 5, low 0, span 5 -> 0.618 level = 5 - 5*0.618
-    np.testing.assert_allclose(last["FIB_0.618"], 5 - 5 * 0.618)
-    np.testing.assert_allclose(last["FIB_0"], 5.0)
-    np.testing.assert_allclose(last["FIB_1"], 0.0)
+    np.testing.assert_allclose(last["FIB_0.618_lookback=5"], 5 - 5 * 0.618)
+    np.testing.assert_allclose(last["FIB_0_lookback=5"], 5.0)
+    np.testing.assert_allclose(last["FIB_1_lookback=5"], 0.0)
 
 
 def test_fib_direction_flips_on_a_down_swing() -> None:
     highs = [5, 4, 3, 2, 1]
     lows = [4, 3, 2, 1, 0]
     out = zeonta.fib_retracement(highs, lows, lookback=5)
-    assert out["FIBDIR"].iloc[-1] == -1.0
-    np.testing.assert_allclose(out["FIB_0.5"].iloc[-1], 0 + 5 * 0.5)
+    assert out["FIBDIR_lookback=5"].iloc[-1] == -1.0
+    np.testing.assert_allclose(out["FIB_0.5_lookback=5"].iloc[-1], 0 + 5 * 0.5)
 
 
 def test_fib_extensions_are_opt_in() -> None:
     base = zeonta.fib_retracement([1, 2, 3], [0, 1, 2], lookback=3)
     extended = zeonta.fib_retracement([1, 2, 3], [0, 1, 2], lookback=3, extensions=True)
-    assert "FIB_1.618" not in base.columns
-    assert "FIB_1.618" in extended.columns
+    assert "FIB_1.618_lookback=3" not in base.columns
+    assert "FIB_1.618_lookback=3" in extended.columns
+
+
+def test_fib_lookback_is_in_the_name_only_when_not_the_default(ohlcv: pd.DataFrame) -> None:
+    default = zeonta.fib_retracement(ohlcv["high"], ohlcv["low"])
+    shorter = zeonta.fib_retracement(ohlcv["high"], ohlcv["low"], lookback=60)
+    assert "FIBDIR" in default.columns
+    assert "FIBDIR_lookback=60" in shorter.columns
+    combined = pd.concat([default, shorter], axis=1)
+    assert combined.columns.is_unique
 
 
 def test_fib_rejects_empty_ratios() -> None:
@@ -597,7 +609,7 @@ def test_sample_entropy_rejects_window_below_twenty() -> None:
 
 
 def test_sample_entropy_rejects_m_below_one() -> None:
-    with pytest.raises(ValueError, match="'m' must be an integer >= 1"):
+    with pytest.raises(ValueError, match="'m' must be >= 1, got 0"):
         zeonta.sample_entropy(list(range(1, 50)), m=0)
 
 
@@ -661,7 +673,7 @@ def test_approximate_entropy_rejects_window_below_twenty() -> None:
 
 
 def test_approximate_entropy_rejects_m_below_one() -> None:
-    with pytest.raises(ValueError, match="'m' must be an integer >= 1"):
+    with pytest.raises(ValueError, match="'m' must be >= 1, got 0"):
         zeonta.approximate_entropy(list(range(1, 50)), m=0)
 
 
@@ -699,7 +711,7 @@ def test_permutation_entropy_rejects_window_below_twenty() -> None:
 
 
 def test_permutation_entropy_rejects_order_below_two() -> None:
-    with pytest.raises(ValueError, match="'order' must be an integer >= 2"):
+    with pytest.raises(ValueError, match="'order' must be >= 2, got"):
         zeonta.permutation_entropy(list(range(1, 50)), order=1)
 
 
@@ -764,7 +776,7 @@ def test_shannon_entropy_rejects_window_below_twenty() -> None:
 
 
 def test_shannon_entropy_rejects_bins_below_two() -> None:
-    with pytest.raises(ValueError, match="'bins' must be an integer >= 2"):
+    with pytest.raises(ValueError, match="'bins' must be >= 2, got"):
         zeonta.shannon_entropy(list(range(1, 50)), bins=1)
 
 
@@ -888,12 +900,12 @@ def test_multiscale_entropy_short_input_is_all_nan_not_an_error() -> None:
 
 
 def test_multiscale_entropy_rejects_scales_below_one() -> None:
-    with pytest.raises(ValueError, match="'scales' must be an integer >= 1"):
+    with pytest.raises(ValueError, match="'scales' must be >= 1, got"):
         zeonta.multiscale_entropy(list(range(1, 30)), window=20, scales=0)
 
 
 def test_multiscale_entropy_rejects_m_below_one() -> None:
-    with pytest.raises(ValueError, match="'m' must be an integer >= 1"):
+    with pytest.raises(ValueError, match="'m' must be >= 1, got 0"):
         zeonta.multiscale_entropy(list(range(1, 30)), window=20, m=0)
 
 
@@ -930,5 +942,186 @@ def test_kl_divergence_rejects_short_not_less_than_long() -> None:
 
 
 def test_kl_divergence_rejects_bins_below_two() -> None:
-    with pytest.raises(ValueError, match="'bins' must be an integer >= 2"):
+    with pytest.raises(ValueError, match="'bins' must be >= 2, got"):
         zeonta.kl_divergence(list(range(1, 130)), short=20, long=100, bins=1)
+
+
+def _vwap_inputs(ohlcv: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    frame = ohlcv.set_index(pd.date_range("2024-01-01", periods=len(ohlcv), freq="h"))
+    return frame["high"], frame["low"], frame["close"], frame["volume"]
+
+
+def test_vwap_default_names_are_unchanged(ohlcv: pd.DataFrame) -> None:
+    high, low, close, volume = _vwap_inputs(ohlcv)
+    assert list(zeonta.vwap(high, low, close, volume).columns) == [
+        "VWAP_session",
+        "VWAPU_session",
+        "VWAPL_session",
+    ]
+    # length has no effect in session mode, so it never enters the name.
+    assert list(zeonta.vwap(high, low, close, volume, length=5, std=1).columns) == [
+        "VWAP_session",
+        "VWAPU_session",
+        "VWAPL_session",
+    ]
+    rolling = zeonta.vwap(high, low, close, volume, anchor="rolling")
+    assert list(rolling.columns) == ["VWAP_rolling_20", "VWAPU_rolling_20", "VWAPL_rolling_20"]
+
+
+def test_vwap_non_default_std_gets_a_distinct_name(ohlcv: pd.DataFrame) -> None:
+    high, low, close, volume = _vwap_inputs(ohlcv)
+    default = zeonta.vwap(high, low, close, volume)
+    wide = zeonta.vwap(high, low, close, volume, std=2)
+    assert list(wide.columns) == [
+        "VWAP_session_std=2.0",
+        "VWAPU_session_std=2.0",
+        "VWAPL_session_std=2.0",
+    ]
+    assert not set(wide.columns) & set(default.columns)
+    assert zeonta.role(wide, "upper").name == "VWAPU_session_std=2.0"
+    rolling = zeonta.vwap(high, low, close, volume, anchor="rolling", length=10, std=1.5)
+    assert rolling.columns[0] == "VWAP_rolling_10_std=1.5"
+
+
+def test_vwap_session_length_genuinely_has_no_effect(ohlcv: pd.DataFrame) -> None:
+    high, low, close, volume = _vwap_inputs(ohlcv)
+    pd.testing.assert_frame_equal(
+        zeonta.vwap(high, low, close, volume, length=5),
+        zeonta.vwap(high, low, close, volume, length=50),
+    )
+
+
+def test_divergence_non_default_rsi_length_gets_a_distinct_name(ohlcv: pd.DataFrame) -> None:
+    high, low, close = ohlcv["high"], ohlcv["low"], ohlcv["close"]
+    assert zeonta.divergence(high, low, close).columns[0] == "DIVREGBULL_5_5"
+    assert zeonta.divergence(high, low, close, osc_length=7).columns[0] == (
+        "DIVREGBULL_5_5_osc_length=7"
+    )
+    # osc_length is ignored when an oscillator is supplied, so it stays out of the name.
+    supplied = zeonta.divergence(high, low, close, oscillator=close, osc_length=7)
+    assert supplied.columns[0] == "DIVREGBULL_5_5"
+
+
+def test_multifractal_dfa_accepts_negative_and_zero_moment_orders() -> None:
+    rng = np.random.default_rng(2)
+    prices = 100.0 * np.cumprod(1 + rng.normal(scale=0.01, size=80))
+    result = zeonta.multifractal_dfa(prices, window=40, q_min=-2, q_max=0)
+    assert result.name == "MFDFA_40_-2.0_0.0"
+
+
+def _scalar_markov_probability(y: list[float], max_iterations: int, tolerance: float) -> float:
+    """Independent, plain-Python-float 2-state Hamilton filter / Kim smoother / EM.
+
+    Same deterministic seed and floors as markov_regime_switching(); written
+    with no NumPy at all so the batched implementation is checked against a
+    second, structurally different transcription of the same algorithm.
+    """
+    var_floor, prob_floor = 1e-12, 1e-6
+    size = len(y)
+    ordered = sorted(y)
+    median = (ordered[(size - 1) // 2] + ordered[size // 2]) / 2.0
+    low = [v for v in y if v <= median] or y
+    high = [v for v in y if v > median] or y
+
+    def mean_var(xs: list[float]) -> tuple[float, float]:
+        m = sum(xs) / len(xs)
+        return m, max(sum((x - m) ** 2 for x in xs) / len(xs), var_floor)
+
+    (mu0, s0), (mu1, s1) = mean_var(low), mean_var(high)
+    p00 = p11 = 0.9
+
+    def hamilton() -> tuple[list[tuple[float, float]], list[tuple[float, float]], float]:
+        f0f, f1f = max(s0, var_floor), max(s1, var_floor)
+        den = (1.0 - p00) + (1.0 - p11)
+        a = (1.0 - p11) / den
+        b = 1.0 - a
+        filt, pred, ll = [], [], 0.0
+        for v in y:
+            q0 = a * p00 + b * (1.0 - p11)
+            q1 = a * (1.0 - p00) + b * p11
+            d0 = math.exp(-0.5 * (v - mu0) ** 2 / f0f) / math.sqrt(2.0 * math.pi * f0f)
+            d1 = math.exp(-0.5 * (v - mu1) ** 2 / f1f) / math.sqrt(2.0 * math.pi * f1f)
+            total = max(q0 * d0 + q1 * d1, var_floor)
+            a, b = q0 * d0 / total, q1 * d1 / total
+            ll += math.log(total)
+            filt.append((a, b))
+            pred.append((q0, q1))
+        return filt, pred, ll
+
+    previous = None
+    for _ in range(max_iterations):
+        filt, pred, ll = hamilton()
+        if previous is not None and ll - previous < tolerance:
+            break
+        previous = ll
+        trans = ((p00, 1.0 - p00), (1.0 - p11, p11))
+        smooth = [(0.0, 0.0)] * size
+        smooth[-1] = filt[-1]
+        xi = [[0.0, 0.0], [0.0, 0.0]]
+        g = [0.0, 0.0]
+        for t in range(size - 2, -1, -1):
+            r = [smooth[t + 1][j] / max(pred[t + 1][j], var_floor) for j in (0, 1)]
+            row = []
+            for i in (0, 1):
+                xs = [filt[t][i] * trans[i][j] * r[j] for j in (0, 1)]
+                xi[i][0] += xs[0]
+                xi[i][1] += xs[1]
+                row.append(xs[0] + xs[1])
+            smooth[t] = (row[0], row[1])
+            g[0] += row[0]
+            g[1] += row[1]
+        tot = [max(sum(sm[j] for sm in smooth), var_floor) for j in (0, 1)]
+        mu = [sum(sm[j] * v for sm, v in zip(smooth, y, strict=True)) / tot[j] for j in (0, 1)]
+        var = [
+            max(
+                sum(sm[j] * (v - mu[j]) ** 2 for sm, v in zip(smooth, y, strict=True)) / tot[j],
+                var_floor,
+            )
+            for j in (0, 1)
+        ]
+        mu0, mu1, s0, s1 = mu[0], mu[1], var[0], var[1]
+        p00 = min(max(xi[0][0] / max(g[0], var_floor), prob_floor), 1.0 - prob_floor)
+        p11 = min(max(xi[1][1] / max(g[1], var_floor), prob_floor), 1.0 - prob_floor)
+
+    filt, _, _ = hamilton()
+    return filt[-1][1] if s1 >= s0 else filt[-1][0]
+
+
+def test_markov_regime_switching_matches_an_independent_scalar_em() -> None:
+    rng = np.random.default_rng(0)
+    returns = np.concatenate([rng.normal(scale=0.002, size=40), rng.normal(scale=0.03, size=40)])
+    prices = 100.0 * np.cumprod(1 + returns)
+    window = 30
+    result = zeonta.markov_regime_switching(prices, window=window).to_numpy()
+    log_returns = np.diff(np.log(prices))
+    for bar in range(window, len(prices), 7):
+        segment = log_returns[bar - window : bar].tolist()
+        expected = _scalar_markov_probability(segment, 50, 1e-6)
+        assert abs(result[bar] - expected) <= 1e-12, bar
+
+
+def test_markov_regime_switching_does_not_depend_on_how_windows_are_batched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows converge at different EM iterations; batching them together
+    (and dropping converged ones mid-batch) must not change any window's
+    result by even one bit."""
+    rng = np.random.default_rng(7)
+    scales = [0.002, 0.03, 0.004, 0.025]
+    returns = np.concatenate([rng.normal(scale=scale, size=150) for scale in scales])
+    prices = 100.0 * np.cumprod(1 + returns)
+    prices[300] = np.nan
+    together = advanced.markov_regime_switching(prices).to_numpy()
+    monkeypatch.setattr(advanced, "_MRSW_BATCH", 37)
+    small_batches = advanced.markov_regime_switching(prices).to_numpy()
+    assert together.tobytes() == small_batches.tobytes()
+    # The missing price poisons log returns 300 and 301; windows clear 100 bars later.
+    assert np.isnan(together[300:401]).all()
+    assert np.isfinite(together[401:]).all()
+
+
+def test_markov_stationary_distribution_falls_back_on_a_non_mixing_chain() -> None:
+    p = np.array([1.0, 0.9])
+    distribution = advanced._markov_stationary_distribution(p, p)
+    np.testing.assert_allclose(distribution[:, 0], [0.5, 0.5])
+    np.testing.assert_allclose(distribution[:, 1], [0.5, 0.5])

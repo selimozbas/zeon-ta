@@ -84,8 +84,31 @@ def test_a_missing_bar_is_nan_but_later_bars_recover() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", category=RuntimeWarning)
         result = wavelet_lead_lag(a, b, period=10)
-    assert np.isnan(result["XWT_POWER"].iloc[60])
-    assert result["XWT_POWER"].iloc[200:].notna().all()
+    assert np.isnan(result["XWT_POWER_period=10"].iloc[60])
+    assert result["XWT_POWER_period=10"].iloc[200:].notna().all()
+
+
+def test_default_column_names_are_unchanged() -> None:
+    a, b = _sine_pair(period=20, lag=3, n=120)
+    assert list(wavelet_lead_lag(a, b).columns) == ["XWT_POWER", "XWT_PHASE"]
+    assert list(wavelet_lead_lag(a, b, period=20, omega0=6, e_foldings=3).columns) == [
+        "XWT_POWER",
+        "XWT_PHASE",
+    ]
+
+
+def test_non_default_parameters_get_distinct_column_names() -> None:
+    a, b = _sine_pair(period=20, lag=3, n=120)
+    result = wavelet_lead_lag(a, b, period=30, omega0=8.0, e_foldings=2.5)
+    assert list(result.columns) == [
+        "XWT_POWER_period=30_omega0=8.0_e_foldings=2.5",
+        "XWT_PHASE_period=30_omega0=8.0_e_foldings=2.5",
+    ]
+    assert result.attrs["roles"] == {"power": result.columns[0], "phase": result.columns[1]}
+    assert list(wavelet_lead_lag(a, b, omega0=5.0).columns) == [
+        "XWT_POWER_omega0=5.0",
+        "XWT_PHASE_omega0=5.0",
+    ]
 
 
 def test_rejects_misaligned_series_indices() -> None:

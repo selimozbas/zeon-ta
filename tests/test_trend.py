@@ -77,6 +77,44 @@ def test_supertrend_never_flips_in_a_steady_uptrend() -> None:
     assert (direction == 1.0).all()
 
 
+def test_supertrend_matches_a_hand_traced_ratchet_and_flip_sequence() -> None:
+    """Trace seed, ratchet, hold, flip and band reset by hand.
+
+    Every bar has High - Low = 2 and opens its range around the previous
+    close (prev close always inside [Low, High]), so True Range is exactly 2
+    on every bar and ATR(2) is exactly 2 from its seed onward. With
+    multiplier=1 the basic bands are simply hl2 +/- 2, which keeps the
+    arithmetic exact and the trace about the ratchet logic alone."""
+    high = [11.0, 12.0, 13.0, 12.5, 11.0, 10.5, 11.0, 12.5, 13.5]
+    low = [9.0, 10.0, 11.0, 10.5, 9.0, 8.5, 9.0, 10.5, 11.5]
+    close = [10.0, 11.5, 12.5, 11.0, 9.5, 9.0, 10.5, 12.0, 13.0]
+    out = zeonta.supertrend(high, low, close, length=2, multiplier=1.0)
+
+    # bar | hl2  | basic U / L | final U                    | final L                    | dir | line
+    # 0   | 10   |   -         | ATR(2) still warming up -> NaN
+    # 1   | 11   | 13 / 9      | seed: 13                   | seed: 9                    | +1  | 9
+    # 2   | 12   | 14 / 10     | 14 !< 13, 11.5 !> 13: hold 13 | 10 > 9: ratchet up 10    | +1  | 10   (12.5 !< 10)
+    # 3   | 11.5 | 13.5 / 9.5  | hold 13                    | 9.5 !> 10, 12.5 !< 10: hold 10 | +1 | 10 (11 !< 10)
+    # 4   | 10   | 12 / 8      | 12 < 13: ratchet down 12   | 8 !> 10, 11 !< 10: hold 10 | -1  | 12   (9.5 < 10: flip)
+    # 5   | 9.5  | 11.5 / 7.5  | 11.5 < 12: 11.5            | prev close 9.5 < 10: reset 7.5 | -1 | 11.5 (9 !> 11.5)
+    # 6   | 10   | 12 / 8      | 12 !< 11.5, 9 !> 11.5: hold 11.5 | 8 > 7.5: 8           | -1  | 11.5 (10.5 !> 11.5)
+    # 7   | 11.5 | 13.5 / 9.5  | hold 11.5                  | 9.5 > 8: 9.5               | +1  | 9.5  (12 > 11.5: flip)
+    # 8   | 12.5 | 14.5 / 10.5 | prev close 12 > 11.5: reset 14.5 | 10.5 > 9.5: 10.5     | +1  | 10.5 (13 !< 10.5)
+    expected_line = [np.nan, 9.0, 10.0, 10.0, 12.0, 11.5, 11.5, 9.5, 10.5]
+    expected_direction = [np.nan, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0]
+
+    np.testing.assert_array_equal(out["SUPERT_2_1.0"].to_numpy(), expected_line)
+    np.testing.assert_array_equal(out["SUPERTd_2_1.0"].to_numpy(), expected_direction)
+    np.testing.assert_array_equal(
+        out["SUPERTl_2_1.0"].to_numpy(),
+        [np.nan, 9.0, 10.0, 10.0, np.nan, np.nan, np.nan, 9.5, 10.5],
+    )
+    np.testing.assert_array_equal(
+        out["SUPERTs_2_1.0"].to_numpy(),
+        [np.nan, np.nan, np.nan, np.nan, 12.0, 11.5, 11.5, np.nan, np.nan],
+    )
+
+
 def test_supertrend_skips_forward_when_the_natural_seed_bar_is_a_gap() -> None:
     """If the very first bar with a computable ATR is itself a gap bar (its
     own close is NaN), the seed search must keep looking forward rather than
@@ -259,12 +297,40 @@ def test_ichimoku_forward_cloud_falls_back_to_integers_without_a_datetime_index(
     assert len(forward) == 26
 
 
+def test_ichimoku_forward_cloud_falls_back_to_integers_on_two_dates_without_a_freq() -> None:
+    """pandas.infer_freq *raises* (rather than returning None) below three
+    dates, so a 2-bar DatetimeIndex with no freq set must degrade to the
+    documented integer continuation instead of crashing."""
+    index = pd.DatetimeIndex(["2024-01-01", "2024-01-03"])
+    close = pd.Series([2.0, 3.0], index=index)
+    _, forward = zeonta.ichimoku(close, close - 1, close, displacement=2)
+    assert isinstance(forward.index, pd.RangeIndex)
+    assert list(forward.index) == [2, 3]
+
+
+def test_ichimoku_forward_cloud_uses_an_explicit_freq_even_on_two_dates() -> None:
+    index = pd.date_range("2024-01-01", periods=2, freq="D")
+    close = pd.Series([2.0, 3.0], index=index)
+    _, forward = zeonta.ichimoku(close, close - 1, close, displacement=2)
+    assert list(forward.index) == list(pd.date_range("2024-01-03", periods=2, freq="D"))
+
+
 def test_ichimoku_chikou_is_shifted_backward(ohlcv: pd.DataFrame) -> None:
     visible, _ = zeonta.ichimoku(ohlcv["high"], ohlcv["low"], ohlcv["close"])
     np.testing.assert_allclose(
         visible["ICS_26"].iloc[:-26], ohlcv["close"].iloc[26:], equal_nan=True
     )
     assert visible["ICS_26"].iloc[-26:].isna().all()
+
+
+def test_ichimoku_docstring_warns_that_chikou_is_look_ahead() -> None:
+    """ICS row t holds close[t + displacement], so it shares a frame with
+    causal columns while being unusable as a bar-t signal; the docstring must
+    say so explicitly, the way support_resistance's does for its pivots."""
+    doc = zeonta.ichimoku.__doc__ or ""
+    assert "Warning\n    -------" in doc
+    assert "look-ahead" in doc
+    assert "close[t + displacement]" in doc
 
 
 def test_donchian_brackets_price(ohlcv: pd.DataFrame) -> None:
@@ -295,9 +361,7 @@ def test_psar_never_flips_when_price_only_ever_rises() -> None:
 def test_psar_stays_below_the_low_on_continuation_bars_in_an_uptrend(
     ohlcv: pd.DataFrame,
 ) -> None:
-    """The reversal bar itself is exempt: SAR there is set to the old extreme
-    point, which is not guaranteed to respect the reversal bar's own low —
-    a documented quirk of the classic algorithm, not a bug."""
+    """Continuation bars only; reversal bars have their own test below."""
     out = _psar(ohlcv)
     line = out["PSAR_0.02_0.02_0.2"].to_numpy()
     direction = out["PSARd_0.02_0.02_0.2"].to_numpy()
@@ -317,6 +381,76 @@ def test_psar_stays_above_the_high_on_continuation_bars_in_a_downtrend(
     for i in range(2, len(direction)):
         if direction[i] == -1.0 and direction[i - 1] == -1.0:
             assert line[i] >= high[i] - 1e-9, f"bar {i}"
+
+
+def test_psar_reversal_bar_sar_sits_outside_the_reversal_bar_itself(
+    ohlcv: pd.DataFrame,
+) -> None:
+    """A flip's new SAR is clamped to max(EP, prior high, high) going short and
+    min(EP, prior low, low) going long, as TA-Lib and pandas-ta do — so the
+    fresh stop never lands inside the bar that triggered it. Before the clamp,
+    fixture bar 6 (an outside bar: H=102.2110 above the prior EP 102.0089)
+    printed SAR=102.0089, *below* its own high, as a short stop."""
+    out = _psar(ohlcv)
+    line = out["PSAR_0.02_0.02_0.2"].to_numpy()
+    direction = out["PSARd_0.02_0.02_0.2"].to_numpy()
+    high = ohlcv["high"].to_numpy()
+    low = ohlcv["low"].to_numpy()
+
+    assert direction[5] == 1.0
+    assert direction[6] == -1.0
+    assert line[6] == high[6] == 102.211
+
+    flips = [i for i in range(2, len(direction)) if direction[i] != direction[i - 1]]
+    assert len(flips) > 10
+    for i in flips:
+        if direction[i] == -1.0:
+            assert line[i] >= max(high[i], high[i - 1]), f"bar {i}"
+        else:
+            assert line[i] <= min(low[i], low[i - 1]), f"bar {i}"
+
+
+def test_psar_matches_a_hand_traced_sequence_with_outside_bar_reversals() -> None:
+    """Trace seed, boundary clamp, AF growth and cap, and two outside-bar
+    reversals (one each way) by hand. start=increment=0.1 and max_af=0.2 so
+    the cap is reached within two new extremes."""
+    high = [10.0, 11.0, 12.0, 13.0, 14.0, 14.5, 13.0, 12.0, 11.0, 10.0, 13.0, 14.0]
+    low = [9.0, 10.0, 11.0, 12.0, 12.5, 10.0, 11.0, 9.0, 8.0, 7.5, 7.0, 12.0]
+    out = zeonta.parabolic_sar(high, low, start=0.1, increment=0.1, max_af=0.2)
+
+    # Bar 0: no prior bar -> NaN.
+    # Bar 1 (seed): midpoint 10.5 >= bar 0's 9.5 -> long. SAR = low[0] = 9,
+    #   EP = high[1] = 11, AF = 0.1.
+    # Bar 2: 9 + 0.1 * (11 - 9) = 9.2, clamped to min(9.2, lows 9, 10) = 9.
+    #   High 12 > EP -> EP 12, AF 0.2.
+    # Bar 3: 9 + 0.2 * (12 - 9) = 9.6 (clamp min(9.6, 10, 11) leaves it).
+    #   High 13 > EP -> EP 13, AF min(0.3, 0.2) = 0.2 (capped).
+    # Bar 4: 9.6 + 0.2 * (13 - 9.6) = 10.28 (clamp min(10.28, 11, 12) leaves it).
+    #   High 14 -> EP 14, AF stays 0.2.
+    # Bar 5 (outside bar, flips short): 10.28 + 0.2 * (14 - 10.28) = 11.024,
+    #   clamp leaves it; low 10 < 11.024 -> reverse. New SAR =
+    #   max(EP 14, prior high 14, this high 14.5) = 14.5 — the unclamped old EP
+    #   (14) would sit *inside* this very bar. EP = 10, AF = 0.1.
+    # Bar 6: 14.5 - 0.1 * (14.5 - 10) = 14.05, clamped to max(14.05, highs 14, 14.5) = 14.5.
+    #   Neither a new low nor a cross.
+    # Bar 7: 14.05 again, clamped to max(14.05, 14.5, 13) = 14.5. Low 9 < 10 -> EP 9, AF 0.2.
+    # Bar 8: 14.5 - 0.2 * (14.5 - 9) = 13.4 (clamp max(13.4, 13, 12) leaves it).
+    #   Low 8 -> EP 8, AF min(0.3, 0.2) = 0.2 (capped).
+    # Bar 9: 13.4 - 0.2 * (13.4 - 8) = 12.32 (clamp max(12.32, 12, 11) leaves it).
+    #   Low 7.5 -> EP 7.5.
+    # Bar 10 (outside bar, flips long): 12.32 - 0.2 * (12.32 - 7.5) = 11.356,
+    #   clamp max(11.356, 11, 10) leaves it; high 13 > 11.356 -> reverse. New SAR =
+    #   min(EP 7.5, prior low 7.5, this low 7) = 7 — the old EP (7.5) would sit
+    #   inside this bar. EP = 13, AF = 0.1.
+    # Bar 11: 7 + 0.1 * (13 - 7) = 7.6, clamped to min(7.6, lows 7.5, 7) = 7.
+    #   High 14 -> EP 14, AF 0.2.
+    expected_sar = [np.nan, 9.0, 9.0, 9.6, 10.28, 14.5, 14.5, 14.5, 13.4, 12.32, 7.0, 7.0]
+    expected_direction = [np.nan, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0]
+
+    np.testing.assert_allclose(
+        out["PSAR_0.1_0.1_0.2"].to_numpy(), expected_sar, rtol=1e-12, equal_nan=True
+    )
+    np.testing.assert_array_equal(out["PSARd_0.1_0.1_0.2"].to_numpy(), expected_direction)
 
 
 def test_psar_direction_is_only_ever_plus_or_minus_one(ohlcv: pd.DataFrame) -> None:
@@ -379,6 +513,15 @@ def test_psar_gap_bar_is_nan_and_state_freezes_across_it() -> None:
     # back up rather than propagating NaN forever.
     assert line.iloc[11:].notna().all()
     assert direction.iloc[11:].notna().all()
+
+
+def test_psar_is_all_nan_without_two_consecutive_valid_bars() -> None:
+    """The seed needs two back-to-back valid bars; alternating gaps (and a
+    single-bar input) never provide one, so the output is all NaN, no crash."""
+    nan = float("nan")
+    out = zeonta.parabolic_sar([2.0, nan, 2.0, nan, 2.0], [1.0, 1.0, nan, 1.0, 1.0])
+    assert out.isna().all().all()
+    assert zeonta.parabolic_sar([2.0], [1.0]).isna().all().all()
 
 
 def test_psar_gap_bar_does_not_silently_produce_a_finite_value() -> None:
@@ -554,11 +697,28 @@ def test_choppiness_index_matches_the_hand_computed_value() -> None:
     np.testing.assert_allclose(result.iloc[-1], 56.87517618749675)
 
 
-def test_choppiness_index_is_bounded_zero_to_hundred(ohlcv: pd.DataFrame) -> None:
+def test_choppiness_index_stays_within_zero_to_hundred_on_ordinary_data(
+    ohlcv: pd.DataFrame,
+) -> None:
     result = zeonta.choppiness_index(
         ohlcv["high"], ohlcv["low"], ohlcv["close"], length=14
     ).dropna()
     assert result.between(0.0, 100.0).all()
+
+
+def test_choppiness_index_can_exceed_hundred_after_a_gap_into_a_tight_window() -> None:
+    """100 is not a hard ceiling: the window's oldest bar measures its True
+    Range from the close *before* the window. At the last bar the window is
+    bars 1..14; bar 1's TR = 109.5 - 100.0 = 9.5 (the gap), the other 13 are
+    0.5 each, so Sum(TR) = 9.5 + 6.5 = 16 against HH - LL = 0.5, and
+    CHOP = 100 * log10(16 / 0.5) / log10(14) ~= 131.3. The value is reported
+    as-is, not clipped."""
+    high = [110.0] + [100.5] * 14
+    low = [109.0] + [100.0] * 14
+    close = [109.5] + [100.2] * 14
+    result = zeonta.choppiness_index(high, low, close, length=14)
+    np.testing.assert_allclose(result.iloc[-1], 100.0 * np.log10(32.0) / np.log10(14.0))
+    assert result.iloc[-1] > 131.0
 
 
 def test_choppiness_index_is_nan_on_a_flat_series() -> None:

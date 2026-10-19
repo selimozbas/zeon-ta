@@ -18,6 +18,7 @@ from ._core import (
     Number,
     as_array,
     common_index,
+    param_suffix,
     require_aligned_index,
     require_same_length,
     rolling_mean,
@@ -260,7 +261,9 @@ def wavelet_lead_lag(
     -------
     pandas.DataFrame
         Columns ``XWT_POWER`` and ``XWT_PHASE``. The first bars — as many
-        as the kernel's truncated length needs — are ``NaN``.
+        as the kernel's truncated length needs — are ``NaN``. Each parameter
+        that differs from its default appends ``_{name}={value}`` to both
+        names, in signature order (e.g. ``XWT_POWER_period=30_omega0=8.0``).
 
     Examples
     --------
@@ -303,10 +306,16 @@ def wavelet_lead_lag(
         power[i] = float(np.abs(w_xy))
         phase[i] = float(np.arctan2(w_xy.imag, w_xy.real))
 
+    # Non-default parameters are named so they can't collide with the defaults.
+    suffix = param_suffix(
+        ("period", period, 20), ("omega0", omega0, 6.0), ("e_foldings", e_foldings, 3.0)
+    )
+    power_name, phase_name = f"XWT_POWER{suffix}", f"XWT_PHASE{suffix}"
+
     index = common_index(close_a, close_b)
     return wrap_frame(
-        {"XWT_POWER": power, "XWT_PHASE": phase},
+        {power_name: power, phase_name: phase},
         index,
-        order=["XWT_POWER", "XWT_PHASE"],
-        roles={"power": "XWT_POWER", "phase": "XWT_PHASE"},
+        order=[power_name, phase_name],
+        roles={"power": power_name, "phase": phase_name},
     )

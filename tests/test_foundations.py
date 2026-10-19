@@ -253,3 +253,49 @@ def test_williams_fractals_is_nan_when_no_pivot_qualifies() -> None:
 def test_williams_fractals_needs_at_least_five_bars() -> None:
     result = zeonta.williams_fractals([10.0, 11.0, 12.0], [8.0, 9.0, 10.0])
     assert result.isna().all().all()
+
+
+def test_candles_default_names_are_unchanged(ohlcv: pd.DataFrame) -> None:
+    args = (ohlcv["open"], ohlcv["high"], ohlcv["low"], ohlcv["close"])
+    expected = [
+        "CDLBODY",
+        "CDLUPPER",
+        "CDLLOWER",
+        "CDLRANGE",
+        "CDLDIR",
+        "CDLDOJI",
+        "CDLENG",
+        "CDLHAM",
+    ]
+    assert list(zeonta.candles(*args).columns) == expected
+    assert list(zeonta.candles(*args, doji_threshold=0.1, hammer_ratio=2).columns) == expected
+
+
+def test_candles_non_default_thresholds_get_distinct_names(ohlcv: pd.DataFrame) -> None:
+    args = (ohlcv["open"], ohlcv["high"], ohlcv["low"], ohlcv["close"])
+    doji = zeonta.candles(*args, doji_threshold=0.2)
+    assert doji.columns[5] == "CDLDOJI_doji_threshold=0.2"
+    both = zeonta.candles(*args, doji_threshold=0.2, hammer_ratio=3)
+    assert both.columns[7] == "CDLHAM_doji_threshold=0.2_hammer_ratio=3.0"
+    assert zeonta.role(both, "hammer").name == "CDLHAM_doji_threshold=0.2_hammer_ratio=3.0"
+
+
+def test_trend_channel_non_default_multiplier_gets_a_distinct_name(ohlcv: pd.DataFrame) -> None:
+    assert list(zeonta.trend_channel(ohlcv["close"], length=50).columns) == [
+        "LRCM_50",
+        "LRCU_50",
+        "LRCL_50",
+        "LRCSLOPE_50",
+    ]
+    wide = zeonta.trend_channel(ohlcv["close"], length=50, multiplier=3)
+    assert list(wide.columns) == [
+        "LRCM_50_multiplier=3.0",
+        "LRCU_50_multiplier=3.0",
+        "LRCL_50_multiplier=3.0",
+        "LRCSLOPE_50_multiplier=3.0",
+    ]
+
+
+def test_sr_levels_is_exported_but_deliberately_unregistered() -> None:
+    assert "sr_levels" in zeonta.__all__
+    assert "sr_levels" not in {spec.name for spec in zeonta._core.iter_specs()}

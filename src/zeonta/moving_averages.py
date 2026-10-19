@@ -7,11 +7,13 @@ was verified against; see each one's own ``References`` section.
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 import pywt
+from numpy.lib.stride_tricks import sliding_window_view
 
 from ._core import (
     ArrayLike,
@@ -20,6 +22,7 @@ from ._core import (
     common_index,
     ema_values,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_non_negative,
     require_same_length,
@@ -31,6 +34,7 @@ from ._core import (
     super_smoother_values,
     validate_length,
     validate_multiplier,
+    validate_wavelet,
     wilder_values,
     wrap_frame,
     wrap_series,
@@ -366,6 +370,8 @@ def ma_cross(
         Columns ``MAfast_{fast}``, ``MAslow_{slow}`` and ``cross_{fast}_{slow}``,
         where ``cross`` is ``1.0`` on a bullish crossover, ``-1.0`` on a bearish
         crossunder and ``0.0`` otherwise (``NaN`` while either average is warming up).
+        With ``mode="ema"`` every column name gets ``_mode=ema`` appended
+        (e.g. ``MAfast_50_mode=ema``), so SMA and EMA crosses never collide.
 
     Examples
     --------
@@ -395,13 +401,14 @@ def ma_cross(
     cross[comparable & (previous <= 0) & (difference > 0)] = 1.0
     cross[comparable & (previous >= 0) & (difference < 0)] = -1.0
 
-    order = [f"MAfast_{fast}", f"MAslow_{slow}", f"cross_{fast}_{slow}"]
+    mode_suffix = param_suffix(("mode", mode, "sma"))
+    order = [
+        f"MAfast_{fast}{mode_suffix}",
+        f"MAslow_{slow}{mode_suffix}",
+        f"cross_{fast}_{slow}{mode_suffix}",
+    ]
     return wrap_frame(
-        {
-            f"MAfast_{fast}": fast_line,
-            f"MAslow_{slow}": slow_line,
-            f"cross_{fast}_{slow}": cross,
-        },
+        dict(zip(order, (fast_line, slow_line, cross), strict=True)),
         common_index(close),
         order=order,
         roles={"fast": order[0], "slow": order[1], "cross": order[2]},
@@ -604,13 +611,16 @@ def kama(close: ArrayLike, length: int = 10, fast: int = 2, slow: int = 30) -> p
     slow_sc = 2.0 / (slow + 1.0)
     smoothing = (efficiency * (fast_sc - slow_sc) + slow_sc) ** 2
 
-    result = np.full(size, np.nan, dtype="float64")
-    previous = np.nan
+    result = [math.nan] * size
+    previous = math.nan
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    value_list = values.tolist()
+    smoothing_list = smoothing.tolist()
     for i in range(length, size):
-        value = values[i]
-        smoothing_constant = smoothing[i]
-        valid = np.isfinite(value) and np.isfinite(smoothing_constant)
-        if not np.isfinite(previous):
+        value = value_list[i]
+        smoothing_constant = smoothing_list[i]
+        valid = math.isfinite(value) and math.isfinite(smoothing_constant)
+        if not math.isfinite(previous):
             # Not seeded yet: only a fully valid bar can start the recursion.
             if valid:
                 previous = value
@@ -622,7 +632,9 @@ def kama(close: ArrayLike, length: int = 10, fast: int = 2, slow: int = 30) -> p
         # NaN propagate forever, matching ema_values/wilder_values elsewhere.
         result[i] = previous
 
-    return wrap_series(result, common_index(close), f"KAMA_{length}_{fast}_{slow}")
+    return wrap_series(
+        np.array(result, dtype="float64"), common_index(close), f"KAMA_{length}_{fast}_{slow}"
+    )
 
 
 @indicator(
@@ -714,18 +726,21 @@ def kalman_filter(
         finite = np.isfinite(log_price)
         seed = int(np.argmax(finite)) if finite.any() else -1
         if seed >= 0:
-            estimate = log_price[seed]
+            # Plain Python floats: per-element numpy scalar ops dominate this loop.
+            log_list = log_price.tolist()
+            finite_list = finite.tolist()
+            estimate = log_list[seed]
             variance = 1.0
             result[seed] = estimate
             for i in range(seed + 1, size):
-                if not finite[i]:
+                if not finite_list[i]:
                     # Hold the estimate across the gap rather than letting a
                     # single NaN propagate forever, matching kama()/ema_values().
                     result[i] = estimate
                     continue
                 variance += process_variance
                 gain = variance / (variance + measurement_variance)
-                estimate = estimate + gain * (log_price[i] - estimate)
+                estimate = estimate + gain * (log_list[i] - estimate)
                 variance = (1.0 - gain) * variance
                 result[i] = estimate
         result = np.exp(result)
@@ -977,27 +992,30 @@ def instantaneous_trendline(close: ArrayLike, alpha: Number = 0.07) -> pd.Series
     values = as_array(close, "close")
     size = values.shape[0]
 
-    result = np.full(size, np.nan, dtype="float64")
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    isfinite = math.isfinite
+    v = values.tolist()
+    result = [math.nan] * size
     for i in range(2, size):
-        window = values[i - 2 : i + 1]
-        if not np.all(np.isfinite(window)):
+        v0, v1, v2 = v[i], v[i - 1], v[i - 2]
+        if not (isfinite(v0) and isfinite(v1) and isfinite(v2)):
             continue
-        seeded = (values[i] + 2.0 * values[i - 1] + values[i - 2]) / 4.0
+        r1, r2 = result[i - 1], result[i - 2]
         # Ehlers' own bootstrap covers bars 0-6 (indices < 7); a gap that
         # disrupts the recursive state later on falls back to the same
         # seed rather than reading NaN into the filter.
-        if i < 7 or not (np.isfinite(result[i - 1]) and np.isfinite(result[i - 2])):
-            result[i] = seeded
+        if i < 7 or not (isfinite(r1) and isfinite(r2)):
+            result[i] = (v0 + 2.0 * v1 + v2) / 4.0
         else:
             result[i] = (
-                (alpha - alpha * alpha / 4.0) * values[i]
-                + 0.5 * alpha * alpha * values[i - 1]
-                - (alpha - 0.75 * alpha * alpha) * values[i - 2]
-                + 2.0 * (1.0 - alpha) * result[i - 1]
-                - (1.0 - alpha) * (1.0 - alpha) * result[i - 2]
+                (alpha - alpha * alpha / 4.0) * v0
+                + 0.5 * alpha * alpha * v1
+                - (alpha - 0.75 * alpha * alpha) * v2
+                + 2.0 * (1.0 - alpha) * r1
+                - (1.0 - alpha) * (1.0 - alpha) * r2
             )
 
-    return wrap_series(result, common_index(close), f"ITREND_{alpha}")
+    return wrap_series(np.array(result, dtype="float64"), common_index(close), f"ITREND_{alpha}")
 
 
 def _wavelet_denoise_endpoint(segment: np.ndarray, wavelet: str, level: int) -> float:
@@ -1076,8 +1094,10 @@ def wavelet_denoise(
     Returns
     -------
     pandas.Series
-        Named ``WDENOISE_{window}_{wavelet}``. The first ``window - 1``
-        bars are ``NaN`` — there isn't a full window to decompose yet.
+        Named ``WDENOISE_{window}_{wavelet}``, with ``_level={level}``
+        appended when ``level`` is not the default ``2``. The first
+        ``window - 1`` bars are ``NaN`` — there isn't a full window to
+        decompose yet.
 
     Notes
     -----
@@ -1103,8 +1123,8 @@ def wavelet_denoise(
     https://doi.org/10.1093/biomet/81.3.425
     """
     window = validate_length(window, "window", minimum=2)
-    if level < 1:
-        raise ValueError(f"'level' must be >= 1, got {level}")
+    level = validate_length(level, "level")
+    wavelet = validate_wavelet(wavelet)
     max_level = pywt.dwt_max_level(window, pywt.Wavelet(wavelet).dec_len)
     if level > max_level:
         raise ValueError(
@@ -1121,7 +1141,8 @@ def wavelet_denoise(
             continue
         result[i] = _wavelet_denoise_endpoint(segment, wavelet, level)
 
-    return wrap_series(result, common_index(close), f"WDENOISE_{window}_{wavelet}")
+    name = f"WDENOISE_{window}_{wavelet}" + param_suffix(("level", level, 2))
+    return wrap_series(result, common_index(close), name)
 
 
 def _fit_natural_cubic_spline(
@@ -1286,7 +1307,9 @@ def emd_imf1(
     Returns
     -------
     pandas.Series
-        Named ``EMDIMF1_{window}``. ``NaN`` for the first ``window - 1``
+        Named ``EMDIMF1_{window}``, with ``_max_iterations={max_iterations}``
+        and/or ``_sd_threshold={sd_threshold}`` appended (in that order) for
+        each of those set to a non-default value. ``NaN`` for the first ``window - 1``
         bars, and wherever a window never had two-and-two extrema to sift
         even once (e.g. a monotonic or very short-period window).
 
@@ -1324,8 +1347,7 @@ def emd_imf1(
     https://doi.org/10.1098/rspa.1998.0193
     """
     window = validate_length(window, "window", minimum=16)
-    if not isinstance(max_iterations, (int, np.integer)) or max_iterations < 1:
-        raise ValueError(f"'max_iterations' must be an integer >= 1, got {max_iterations!r}")
+    max_iterations = validate_length(max_iterations, "max_iterations")
     sd_threshold = validate_multiplier(sd_threshold, "sd_threshold")
 
     values = as_array(close, "close")
@@ -1339,7 +1361,10 @@ def emd_imf1(
         if imf1 is not None:
             result[i] = imf1[-1]
 
-    return wrap_series(result, common_index(close), f"EMDIMF1_{window}")
+    name = f"EMDIMF1_{window}" + param_suffix(
+        ("max_iterations", max_iterations, 50), ("sd_threshold", sd_threshold, 0.25)
+    )
+    return wrap_series(result, common_index(close), name)
 
 
 @indicator(
@@ -1517,11 +1542,11 @@ def alma(
     weight_sum = weights.sum()
 
     result = np.full(size, np.nan, dtype="float64")
-    for i in range(length - 1, size):
-        window = values[i - length + 1 : i + 1]
-        if not np.all(np.isfinite(window)):
-            continue
-        result[i] = np.dot(window, weights) / weight_sum
+    if size >= length:
+        finite = np.isfinite(values)
+        windows = sliding_window_view(np.where(finite, values, 0.0), length)
+        valid = sliding_window_view(finite, length).all(axis=1)
+        result[length - 1 :] = np.where(valid, windows @ weights / weight_sum, np.nan)
 
     return wrap_series(result, common_index(close), f"ALMA_{length}_{offset}_{sigma}")
 
@@ -1691,13 +1716,12 @@ def vidya(close: ArrayLike, length: int = 14, cmo_length: int = 9) -> pd.Series:
 
     alpha = np.abs(cmo(values, length=cmo_length).to_numpy() / 100.0) * (2.0 / (length + 1.0))
 
-    result = np.full(size, np.nan, dtype="float64")
-    previous = np.nan
-    for i in range(size):
-        value = values[i]
-        factor = alpha[i]
-        valid = np.isfinite(value) and np.isfinite(factor)
-        if not np.isfinite(previous):
+    result = [math.nan] * size
+    previous = math.nan
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    for i, (value, factor) in enumerate(zip(values.tolist(), alpha.tolist(), strict=True)):
+        valid = math.isfinite(value) and math.isfinite(factor)
+        if not math.isfinite(previous):
             if valid:
                 previous = value
                 result[i] = previous
@@ -1707,7 +1731,9 @@ def vidya(close: ArrayLike, length: int = 14, cmo_length: int = 9) -> pd.Series:
         # else: hold `previous` across the gap, matching kama()'s convention.
         result[i] = previous
 
-    return wrap_series(result, common_index(close), f"VIDYA_{length}_{cmo_length}")
+    return wrap_series(
+        np.array(result, dtype="float64"), common_index(close), f"VIDYA_{length}_{cmo_length}"
+    )
 
 
 @indicator(
@@ -1807,21 +1833,22 @@ def frama(high: ArrayLike, low: ArrayLike, length: int = 16) -> pd.Series:
         alpha = np.exp(-4.6 * (dimen - 1.0))
     alpha = np.clip(alpha, 0.01, 1.0)
 
-    result = np.full(size, np.nan, dtype="float64")
-    previous = np.nan
-    for i in range(size):
+    result = [math.nan] * size
+    previous = math.nan
+    # Plain Python floats: per-element numpy scalar ops dominate this loop.
+    for i, (value, factor) in enumerate(zip(price.tolist(), alpha.tolist(), strict=True)):
         if i < length:
-            previous = price[i]
+            previous = value
             result[i] = previous
             continue
-        factor = alpha[i]
-        value = price[i]
-        if np.isfinite(value) and np.isfinite(factor) and np.isfinite(previous):
+        if math.isfinite(value) and math.isfinite(factor) and math.isfinite(previous):
             previous = factor * value + (1.0 - factor) * previous
         # else: hold `previous` across a gap rather than propagating NaN.
         result[i] = previous
 
-    return wrap_series(result, common_index(high, low), f"FRAMA_{length}")
+    return wrap_series(
+        np.array(result, dtype="float64"), common_index(high, low), f"FRAMA_{length}"
+    )
 
 
 #: Guppy's own short-term (speculator) and long-term (investor) EMA groups.

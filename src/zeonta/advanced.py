@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -14,10 +15,12 @@ from ._core import (
     as_array,
     common_index,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_non_negative,
     require_same_length,
     rolling_sum,
+    validate_choice,
     validate_length,
     validate_multiplier,
     wrap_frame,
@@ -97,7 +100,11 @@ def vwap(
     Returns
     -------
     pandas.DataFrame
-        Columns ``VWAP_{anchor}``, ``VWAPU_{anchor}``, ``VWAPL_{anchor}``.
+        Columns ``VWAP_{suffix}``, ``VWAPU_{suffix}``, ``VWAPL_{suffix}``, where
+        ``suffix`` is ``session`` or ``rolling_{length}``, followed by
+        ``_std={std}`` when ``std`` differs from its default of ``1.0`` (e.g.
+        ``VWAP_session_std=2.0``). ``length`` is not part of the session-mode
+        name because it has no effect there.
 
     Raises
     ------
@@ -109,6 +116,12 @@ def vwap(
         volume-weighted average and would otherwise surface only as a silent
         ``NaN`` once a window's net volume happened to cross zero.
 
+    Notes
+    -----
+    Session mode groups bars by calendar date regardless of row order, and
+    accumulates within each date in row order, so the input should be sorted
+    by time, ascending.
+
     Examples
     --------
     >>> import pandas as pd, zeonta
@@ -119,8 +132,7 @@ def vwap(
     >>> round(float(zeonta.vwap(bars['h'], bars['l'], bars['c'], bars['v']).iloc[-1, 0]), 4)
     3.0
     """
-    if anchor not in ("session", "rolling"):
-        raise ValueError(f"'anchor' must be 'session' or 'rolling', got {anchor!r}")
+    anchor = validate_choice(anchor, "anchor", ("session", "rolling"))
     length = validate_length(length)
     factor = validate_multiplier(std, "std")
 
@@ -158,6 +170,8 @@ def vwap(
     deviation = np.sqrt(np.clip(variance, 0.0, None))
 
     suffix = anchor if anchor == "session" else f"rolling_{length}"
+    # Non-default band width is named so it can't collide with the default.
+    suffix += param_suffix(("std", factor, 1.0))
     order = [f"VWAP_{suffix}", f"VWAPU_{suffix}", f"VWAPL_{suffix}"]
     columns = (average, average + factor * deviation, average - factor * deviation)
     return wrap_frame(
@@ -207,7 +221,9 @@ def fib_retracement(
     pandas.DataFrame
         ``FIB_0`` (swing start), ``FIB_1`` (swing end), one ``FIB_{ratio}`` column
         per requested ratio, and ``FIBDIR`` (``1.0`` after an up-swing, ``-1.0``
-        after a down-swing).
+        after a down-swing). A non-default ``lookback`` appends
+        ``_lookback={lookback}`` to every column name (e.g. ``FIB_0_lookback=60``),
+        so two swing lengths never share column names.
 
     Notes
     -----
@@ -219,7 +235,7 @@ def fib_retracement(
     --------
     >>> import zeonta
     >>> out = zeonta.fib_retracement([1, 2, 3, 4, 5], [0, 1, 2, 3, 4], lookback=5)
-    >>> float(out['FIBDIR'].iloc[-1])
+    >>> float(out['FIBDIR_lookback=5'].iloc[-1])
     1.0
     """
     lookback = validate_length(lookback, "lookback", minimum=2)
@@ -257,6 +273,9 @@ def fib_retracement(
         )
     columns["FIBDIR"] = direction
 
+    # Non-default swing length is named so it can't collide with the default.
+    suffix = param_suffix(("lookback", lookback, 100))
+    columns = {f"{name}{suffix}": values for name, values in columns.items()}
     return wrap_frame(columns, common_index(high, low), order=list(columns))
 
 
@@ -324,8 +343,7 @@ def pivot_points(
     ----------
     https://www.tradingview.com/support/solutions/43000521824-pivot-points-standard/
     """
-    if kind not in ("classic", "fibonacci"):
-        raise ValueError(f"'kind' must be 'classic' or 'fibonacci', got {kind!r}")
+    kind = validate_choice(kind, "kind", ("classic", "fibonacci"))
 
     require_aligned_index(high=high, low=low, close=close)
     high_values = as_array(high, "high")
@@ -487,7 +505,9 @@ def divergence(
     pandas.DataFrame
         Four ``1.0``/``0.0`` flag columns — ``DIVREGBULL_...``, ``DIVREGBEAR_...``,
         ``DIVHIDBULL_...``, ``DIVHIDBEAR_...`` — set on the bar of the **later**
-        pivot of each divergent pair.
+        pivot of each divergent pair. The suffix is ``{left}_{right}``,
+        followed by ``_osc_length={osc_length}`` when the default RSI is used
+        with a non-default ``osc_length``.
 
     Warning
     -------
@@ -551,6 +571,9 @@ def divergence(
     scan(low_flags, low_values, at_highs=False)
 
     suffix = f"{left}_{right}"
+    if oscillator is None:
+        # The default RSI's length only matters when no oscillator is supplied.
+        suffix += param_suffix(("osc_length", osc_length, 14))
     order = [
         f"DIVREGBULL_{suffix}",
         f"DIVREGBEAR_{suffix}",
@@ -679,9 +702,7 @@ def higuchi_fractal_dimension(close: ArrayLike, window: int = 100, k_max: int = 
     ----------
     https://doi.org/10.1016/0167-2789(88)90081-4
     """
-    if isinstance(k_max, bool) or not isinstance(k_max, (int, np.integer)) or k_max < 2:
-        raise ValueError(f"'k_max' must be an integer >= 2, got {k_max!r}")
-    k_max = int(k_max)
+    k_max = validate_length(k_max, "k_max", minimum=2)
     window = validate_length(window, "window", minimum=2 * k_max)
     values = as_array(close, "close")
     size = values.shape[0]
@@ -825,78 +846,101 @@ _MRSW_VARIANCE_FLOOR = 1e-12
 _MRSW_PROB_FLOOR = 1e-6
 
 
-def _markov_stationary_distribution(p00: float, p11: float) -> np.ndarray:
-    """Stationary distribution ``[P(S=0), P(S=1)]`` of the 2-state chain.
+#: How many rolling windows are fitted together in one vectorised EM batch.
+#: Every working array is ``(window, 2, batch)`` doubles, so this bounds peak
+#: memory (~``window * 16 KiB`` per array at the default) without changing
+#: any result: each window's arithmetic is elementwise and independent of
+#: which other windows share its batch.
+_MRSW_BATCH = 1024
 
-    Falls back to ``[0.5, 0.5]`` when the chain is (numerically) degenerate,
-    e.g. ``p00 = p11 = 1`` (no mixing at all, so no well-defined stationary
-    distribution exists). Every ``p00``/``p11`` this module actually passes
-    in is either the fixed ``0.9`` seed or already kept within
-    ``[_MRSW_PROB_FLOOR, 1 - _MRSW_PROB_FLOOR]`` by :func:`_markov_m_step`,
-    so this branch is a defensive guard, not a reachable path today.
+
+def _markov_stationary_distribution(p00: np.ndarray, p11: np.ndarray) -> np.ndarray:
+    """Stationary distribution ``[P(S=0), P(S=1)]`` of each 2-state chain.
+
+    *p00*/*p11* hold one chain per element; the result has shape
+    ``(2, n_chains)``. Falls back to ``[0.5, 0.5]`` where a chain is
+    (numerically) degenerate, e.g. ``p00 = p11 = 1`` (no mixing at all, so
+    no well-defined stationary distribution exists). Every ``p00``/``p11``
+    this module actually passes in is either the fixed ``0.9`` seed or
+    already kept within ``[_MRSW_PROB_FLOOR, 1 - _MRSW_PROB_FLOOR]`` by
+    :func:`_markov_m_step`, so the fallback is a defensive guard, not a
+    reachable path today.
     """
     denominator = (1.0 - p00) + (1.0 - p11)
-    if denominator < _MRSW_PROB_FLOOR:  # pragma: no cover - defensive; see docstring
-        return np.array([0.5, 0.5])
-    pi0 = (1.0 - p11) / denominator
-    return np.array([pi0, 1.0 - pi0])
+    pi0 = np.where(
+        denominator < _MRSW_PROB_FLOOR,
+        0.5,
+        (1.0 - p11) / np.maximum(denominator, _MRSW_PROB_FLOOR),
+    )
+    return np.stack([pi0, 1.0 - pi0])
+
+
+def _markov_transition(p00: np.ndarray, p11: np.ndarray) -> np.ndarray:
+    """Transition matrices ``[[p00, 1 - p00], [1 - p11, p11]]``, shape ``(2, 2, n)``."""
+    return np.array([[p00, 1.0 - p00], [1.0 - p11, p11]])
 
 
 def _markov_hamilton_filter(
-    y: np.ndarray, mu: np.ndarray, sigma2: np.ndarray, p00: float, p11: float
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Hamilton (1989) forward filter for one segment of log returns.
+    y: np.ndarray, mu: np.ndarray, sigma2: np.ndarray, p00: np.ndarray, p11: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Hamilton (1989) forward filter, run on many windows at once.
 
-    Returns ``filtered[t, j] = P(S_t=j | Y_1..Y_t)``,
-    ``predicted[t, j] = P(S_t=j | Y_1..Y_{t-1})`` (the one-step-ahead
-    prediction the Kim smoother needs), and the segment's log-likelihood
-    under ``mu``/``sigma2``/``p00``/``p11``.
+    *y* is ``(T, n)`` — one window of log returns per column — and *mu*/
+    *sigma2* are ``(2, n)``, *p00*/*p11* ``(n,)``: one parameter set per
+    window. Returns ``filtered[t, j, k] = P(S_t=j | Y_1..Y_t)`` and
+    ``predicted[t, j, k] = P(S_t=j | Y_1..Y_{t-1})`` (the one-step-ahead
+    prediction the Kim smoother needs) for window ``k``, both
+    ``(T, 2, n)``, and each window's log-likelihood, ``(n,)``. Every
+    operation is elementwise across windows, so window ``k``'s result is
+    exactly what fitting it on its own would give.
     """
-    size = y.shape[0]
-    transition = np.array([[p00, 1.0 - p00], [1.0 - p11, p11]])
+    size, count = y.shape
+    transition = _markov_transition(p00, p11)
     sigma2_floored = np.maximum(sigma2, _MRSW_VARIANCE_FLOOR)
+    normaliser = np.sqrt(2.0 * np.pi * sigma2_floored)
     probability = _markov_stationary_distribution(p00, p11)
 
-    filtered = np.empty((size, 2))
-    predicted = np.empty((size, 2))
-    log_likelihood = 0.0
+    filtered = np.empty((size, 2, count))
+    predicted = np.empty((size, 2, count))
+    log_likelihood = np.zeros(count)
     for t in range(size):
-        predicted_t = probability @ transition
-        density = np.exp(-0.5 * (y[t] - mu) ** 2 / sigma2_floored) / np.sqrt(
-            2.0 * np.pi * sigma2_floored
-        )
+        # probability @ transition, written out for the 2-state case.
+        predicted_t = predicted[t]
+        predicted_t[0] = probability[0] * transition[0, 0] + probability[1] * transition[1, 0]
+        predicted_t[1] = probability[0] * transition[0, 1] + probability[1] * transition[1, 1]
+        density = np.exp(-0.5 * (y[t] - mu) ** 2 / sigma2_floored) / normaliser
         joint = predicted_t * density
-        total = max(float(joint.sum()), _MRSW_VARIANCE_FLOOR)
+        total = np.maximum(joint[0] + joint[1], _MRSW_VARIANCE_FLOOR)
         probability = joint / total
         log_likelihood += np.log(total)
         filtered[t] = probability
-        predicted[t] = predicted_t
 
-    return filtered, predicted, float(log_likelihood)
+    return filtered, predicted, log_likelihood
 
 
 def _markov_kim_smoother(
-    filtered: np.ndarray, predicted: np.ndarray, p00: float, p11: float
+    filtered: np.ndarray, predicted: np.ndarray, p00: np.ndarray, p11: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Kim (1994) backward smoother, given one Hamilton filter pass.
+    """Kim (1994) backward smoother, given one batched Hamilton filter pass.
 
-    Returns ``smoothed[t, j] = P(S_t=j | Y_1..Y_T)`` (``gamma_t(j)``), the
-    segment-summed transition counts ``sum_t xi_t(i, j)`` for
-    ``t = 2..T`` (0-indexed transitions ``0..T-2``), and
-    ``sum_t smoothed[t, i]`` over that same range (the M-step's transition
-    denominator, ``sum_t gamma_{t-1}(i)``).
+    Returns ``smoothed[t, j, k] = P(S_t=j | Y_1..Y_T)`` (``gamma_t(j)``)
+    for window ``k``, the window-summed transition counts
+    ``sum_t xi_t(i, j)`` (``(2, 2, n)``) for ``t = 2..T`` (0-indexed
+    transitions ``0..T-2``), and ``sum_t smoothed[t, i]`` over that same
+    range (``(2, n)``, the M-step's transition denominator,
+    ``sum_t gamma_{t-1}(i)``).
     """
-    transition = np.array([[p00, 1.0 - p00], [1.0 - p11, p11]])
+    transition = _markov_transition(p00, p11)
     size = filtered.shape[0]
-    smoothed = np.empty_like(filtered)
+    smoothed = np.empty(filtered.shape)
     smoothed[-1] = filtered[-1]
-    xi_sum = np.zeros((2, 2))
-    gamma_prior_sum = np.zeros(2)
+    xi_sum = np.zeros_like(transition)
+    gamma_prior_sum = np.zeros_like(filtered[0])
     for t in range(size - 2, -1, -1):
         ratio = smoothed[t + 1] / np.maximum(predicted[t + 1], _MRSW_VARIANCE_FLOOR)
         xi_t = filtered[t][:, None] * transition * ratio[None, :]
         xi_sum += xi_t
-        smoothed[t] = xi_t.sum(axis=1)
+        smoothed[t] = xi_t[:, 0] + xi_t[:, 1]
         gamma_prior_sum += smoothed[t]
 
     return smoothed, xi_sum, gamma_prior_sum
@@ -904,62 +948,113 @@ def _markov_kim_smoother(
 
 def _markov_m_step(
     y: np.ndarray, smoothed: np.ndarray, xi_sum: np.ndarray, gamma_prior_sum: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Closed-form EM M-step update from one E-step's gamma/xi."""
-    totals = np.maximum(smoothed.sum(axis=0), _MRSW_VARIANCE_FLOOR)
-    mu = (smoothed * y[:, None]).sum(axis=0) / totals
-    sigma2 = (smoothed * (y[:, None] - mu[None, :]) ** 2).sum(axis=0) / totals
-    sigma2 = np.maximum(sigma2, _MRSW_VARIANCE_FLOOR)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Closed-form EM M-step update from one batched E-step's gamma/xi.
+
+    The sums over ``t`` are accumulated explicitly, front to back, rather
+    than with ``ndarray.sum(axis=0)``: NumPy picks pairwise or sequential
+    summation depending on the array's memory layout, which would make a
+    window's last-bit result depend on how many other windows share its
+    batch.
+    """
+    size = y.shape[0]
+    totals = smoothed[0].copy()
+    weighted = smoothed[0] * y[0]
+    for t in range(1, size):
+        totals += smoothed[t]
+        weighted += smoothed[t] * y[t]
+    totals = np.maximum(totals, _MRSW_VARIANCE_FLOOR)
+    mu = weighted / totals
+    squared = smoothed[0] * (y[0] - mu) ** 2
+    for t in range(1, size):
+        squared += smoothed[t] * (y[t] - mu) ** 2
+    sigma2 = np.maximum(squared / totals, _MRSW_VARIANCE_FLOOR)
 
     gamma_prior = np.maximum(gamma_prior_sum, _MRSW_VARIANCE_FLOOR)
-    p00 = float(np.clip(xi_sum[0, 0] / gamma_prior[0], _MRSW_PROB_FLOOR, 1.0 - _MRSW_PROB_FLOOR))
-    p11 = float(np.clip(xi_sum[1, 1] / gamma_prior[1], _MRSW_PROB_FLOOR, 1.0 - _MRSW_PROB_FLOOR))
+    p00 = np.clip(xi_sum[0, 0] / gamma_prior[0], _MRSW_PROB_FLOOR, 1.0 - _MRSW_PROB_FLOOR)
+    p11 = np.clip(xi_sum[1, 1] / gamma_prior[1], _MRSW_PROB_FLOOR, 1.0 - _MRSW_PROB_FLOOR)
     return mu, sigma2, p00, p11
 
 
-def _markov_regime_probability(y: np.ndarray, max_iterations: int, tolerance: float) -> float:
-    """Fit the 2-state Hamilton model to one *segment* via EM.
+def _markov_initial_parameters(segment: np.ndarray) -> tuple[float, float, float, float]:
+    """Deterministic EM seed for one window: means/variances of its median halves.
 
-    Returns the filtered probability of its higher-variance regime at the
-    segment's last bar. Initialisation is fixed and deterministic (see
-    :func:`markov_regime_switching`'s docstring): split *y* at its own
-    median into a low/high half to seed each state's mean/variance, and
-    seed both self-transition probabilities at ``0.9``. EM then alternates
-    the Hamilton filter/Kim smoother E-step with the closed-form M-step
-    until the segment's log-likelihood improves by less than *tolerance*,
-    or *max_iterations* is reached — whichever comes first; the last
-    iterate's parameters are used either way.
+    Split *segment* at its own median into a low/high half to seed each
+    state's mean/variance (see :func:`markov_regime_switching`'s
+    docstring). Returns ``(mu_0, mu_1, sigma2_0, sigma2_1)``, variances
+    already floored.
     """
-    median = np.median(y)
-    low_half = y[y <= median]
-    high_half = y[y > median]
+    median = np.median(segment)
+    low_half = segment[segment <= median]
+    high_half = segment[segment > median]
     if low_half.size == 0 or high_half.size == 0:
         # Perfectly flat segment: nothing to split on either side of the
         # median. Seed both states identically; the variance floor below
         # keeps every recursion well-defined regardless.
-        low_half = y
-        high_half = y
+        low_half = segment
+        high_half = segment
+    return (
+        float(low_half.mean()),
+        float(high_half.mean()),
+        max(float(low_half.var()), _MRSW_VARIANCE_FLOOR),
+        max(float(high_half.var()), _MRSW_VARIANCE_FLOOR),
+    )
 
-    mu = np.array([low_half.mean(), high_half.mean()])
-    sigma2 = np.maximum(np.array([low_half.var(), high_half.var()]), _MRSW_VARIANCE_FLOOR)
-    p00 = 0.9
-    p11 = 0.9
 
-    previous_log_likelihood: float | None = None
-    for _ in range(max_iterations):
-        filtered, predicted, log_likelihood = _markov_hamilton_filter(y, mu, sigma2, p00, p11)
-        if (
-            previous_log_likelihood is not None
-            and (log_likelihood - previous_log_likelihood) < tolerance
-        ):
-            break
-        previous_log_likelihood = log_likelihood
-        smoothed, xi_sum, gamma_prior_sum = _markov_kim_smoother(filtered, predicted, p00, p11)
-        mu, sigma2, p00, p11 = _markov_m_step(y, smoothed, xi_sum, gamma_prior_sum)
+def _markov_regime_probabilities(
+    segments: np.ndarray, max_iterations: int, tolerance: float
+) -> np.ndarray:
+    """Fit the 2-state Hamilton model to every row of *segments* via EM.
+
+    *segments* is ``(n, window)``, one all-finite window of log returns per
+    row. Returns, per row, the filtered probability of its higher-variance
+    regime at the window's last bar. Each row is seeded by
+    :func:`_markov_initial_parameters` with both self-transition
+    probabilities at ``0.9``; EM then alternates the Hamilton filter/Kim
+    smoother E-step with the closed-form M-step until that row's
+    log-likelihood improves by less than *tolerance*, or *max_iterations*
+    is reached — whichever comes first; the last iterate's parameters are
+    used either way. Rows are fitted together, vectorised across the batch:
+    a row that has converged is frozen and dropped from later iterations,
+    so every row follows exactly the iteration sequence it would follow if
+    fitted on its own.
+    """
+    count = segments.shape[0]
+    y = np.ascontiguousarray(segments.T)
+    seeds = np.array([_markov_initial_parameters(segment) for segment in segments]).T
+    mu = seeds[:2].copy()
+    sigma2 = seeds[2:].copy()
+    p00 = np.full(count, 0.9)
+    p11 = np.full(count, 0.9)
+
+    active = np.arange(count)
+    previous_log_likelihood = np.full(count, np.nan)
+    for iteration in range(max_iterations):
+        y_active = y[:, active]
+        filtered, predicted, log_likelihood = _markov_hamilton_filter(
+            y_active, mu[:, active], sigma2[:, active], p00[active], p11[active]
+        )
+        if iteration > 0:
+            improving = ~((log_likelihood - previous_log_likelihood[active]) < tolerance)
+            active = active[improving]
+            if active.size == 0:
+                break
+            y_active = y_active[:, improving]
+            filtered = filtered[:, :, improving]
+            predicted = predicted[:, :, improving]
+            log_likelihood = log_likelihood[improving]
+        previous_log_likelihood[active] = log_likelihood
+        smoothed, xi_sum, gamma_prior_sum = _markov_kim_smoother(
+            filtered, predicted, p00[active], p11[active]
+        )
+        mu[:, active], sigma2[:, active], p00[active], p11[active] = _markov_m_step(
+            y_active, smoothed, xi_sum, gamma_prior_sum
+        )
 
     filtered, _, _ = _markov_hamilton_filter(y, mu, sigma2, p00, p11)
-    high_variance_state = 1 if sigma2[1] >= sigma2[0] else 0
-    return float(filtered[-1, high_variance_state])
+    high_variance_state = sigma2[1] >= sigma2[0]
+    probability: np.ndarray = np.where(high_variance_state, filtered[-1, 1], filtered[-1, 0])
+    return probability
 
 
 @indicator(
@@ -1063,7 +1158,10 @@ def markov_regime_switching(
     max_iterations)`` per bar, i.e. ``O(size * window * max_iterations)``
     overall, since each of the ``size`` bars re-runs up to
     *max_iterations* full forward/backward passes over its own *window*.
-    ``BENCHMARKS.md`` does not cover this indicator (only
+    The windows are independent, so they are fitted together, vectorised
+    across up to ~1000 windows at a time (each window still follows exactly
+    its own EM iteration sequence and stopping point) — ~2 s for 10,000
+    bars at the defaults rather than minutes. ``BENCHMARKS.md`` does not cover this indicator (only
     ``supertrend``/``adx``/``parabolic_sar``).
 
     A variance floor (``1e-12``) and a transition-probability floor
@@ -1100,11 +1198,17 @@ def markov_regime_switching(
         log_returns = np.diff(np.log(values), prepend=np.nan)
 
     result = np.full(size, np.nan, dtype="float64")
-    for i in range(window, size + 1):
-        segment = log_returns[i - window : i]
-        if not np.all(np.isfinite(segment)):
-            continue
-        result[i - 1] = _markov_regime_probability(segment, max_iterations, tolerance)
+    if size >= window:
+        # Window k covers log_returns[k : k + window] and reports at bar
+        # k + window - 1; only all-finite windows are fitted.
+        non_finite = np.concatenate(([0], np.cumsum(~np.isfinite(log_returns))))
+        valid = np.flatnonzero(non_finite[window:] - non_finite[:-window] == 0)
+        windows = sliding_window_view(log_returns, window)
+        for start in range(0, valid.size, _MRSW_BATCH):
+            rows = valid[start : start + _MRSW_BATCH]
+            result[rows + window - 1] = _markov_regime_probabilities(
+                windows[rows], max_iterations, tolerance
+            )
 
     return wrap_series(result, common_index(close), f"MRSW_{window}_{max_iterations}_{tolerance}")
 
@@ -1361,15 +1465,6 @@ def _mfdfa_h(profile: np.ndarray, box_sizes: list[int], q: float) -> float:
     return float(slope)
 
 
-def _validate_q(value: Number, name: str) -> float:
-    """Validate a Multifractal DFA moment order: any finite, non-zero real number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"{name!r} must be a number, got {type(value).__name__}")
-    if not np.isfinite(value):
-        raise ValueError(f"{name!r} must be finite, got {value}")
-    return float(value)
-
-
 @indicator(
     category="advanced",
     summary="Width of the generalized-Hurst spectrum across fluctuation sizes (multifractality).",
@@ -1458,8 +1553,9 @@ def multifractal_dfa(
     https://doi.org/10.1016/S0378-4371(02)01383-3
     """
     window = validate_length(window, "window", minimum=32)
-    q_min = _validate_q(q_min, "q_min")
-    q_max = _validate_q(q_max, "q_max")
+    # Moment orders may be any finite real number, zero and negatives included.
+    q_min = validate_multiplier(q_min, "q_min", minimum=-math.inf)
+    q_max = validate_multiplier(q_max, "q_max", minimum=-math.inf)
     if q_min >= q_max:
         raise ValueError(f"'q_min' must be < 'q_max', got q_min={q_min}, q_max={q_max}")
 
@@ -1590,8 +1686,7 @@ def sample_entropy(close: ArrayLike, window: int = 100, m: int = 2, r: Number = 
     https://physionet.org/content/sampen/1.0.0/
     """
     window = validate_length(window, "window", minimum=20)
-    if not isinstance(m, (int, np.integer)) or isinstance(m, bool) or m < 1:
-        raise ValueError(f"'m' must be an integer >= 1, got {m!r}")
+    m = validate_length(m, "m")
     r = validate_multiplier(r, "r")
 
     values = as_array(close, "close")
@@ -1700,8 +1795,7 @@ def approximate_entropy(
     https://www.ncbi.nlm.nih.gov/pmc/articles/PMC54970/
     """
     window = validate_length(window, "window", minimum=20)
-    if not isinstance(m, (int, np.integer)) or isinstance(m, bool) or m < 1:
-        raise ValueError(f"'m' must be an integer >= 1, got {m!r}")
+    m = validate_length(m, "m")
     r = validate_multiplier(r, "r")
 
     values = as_array(close, "close")
@@ -1807,8 +1901,7 @@ def permutation_entropy(
     https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.88.174102
     """
     window = validate_length(window, "window", minimum=20)
-    if not isinstance(order, (int, np.integer)) or isinstance(order, bool) or order < 2:
-        raise ValueError(f"'order' must be an integer >= 2, got {order!r}")
+    order = validate_length(order, "order", minimum=2)
     delay = validate_length(delay, "delay")
     span = (order - 1) * delay + 1
     if window < span + 1:
@@ -1899,8 +1992,7 @@ def shannon_entropy(close: ArrayLike, window: int = 50, bins: int = 10) -> pd.Se
     https://ieeexplore.ieee.org/document/6773024
     """
     window = validate_length(window, "window", minimum=20)
-    if not isinstance(bins, (int, np.integer)) or isinstance(bins, bool) or bins < 2:
-        raise ValueError(f"'bins' must be an integer >= 2, got {bins!r}")
+    bins = validate_length(bins, "bins", minimum=2)
 
     values = as_array(close, "close")
     size = values.shape[0]
@@ -2116,10 +2208,8 @@ def multiscale_entropy(
     89, 068102. https://doi.org/10.1103/PhysRevLett.89.068102
     """
     window = validate_length(window, "window", minimum=20)
-    if not isinstance(scales, (int, np.integer)) or isinstance(scales, bool) or scales < 1:
-        raise ValueError(f"'scales' must be an integer >= 1, got {scales!r}")
-    if not isinstance(m, (int, np.integer)) or isinstance(m, bool) or m < 1:
-        raise ValueError(f"'m' must be an integer >= 1, got {m!r}")
+    scales = validate_length(scales, "scales")
+    m = validate_length(m, "m")
     r = validate_multiplier(r, "r")
 
     values = as_array(close, "close")
@@ -2224,8 +2314,7 @@ def kl_divergence(close: ArrayLike, short: int = 20, long: int = 100, bins: int 
     """
     short = validate_length(short, "short", minimum=20)
     long = validate_length(long, "long", minimum=short + 1)
-    if not isinstance(bins, (int, np.integer)) or isinstance(bins, bool) or bins < 2:
-        raise ValueError(f"'bins' must be an integer >= 2, got {bins!r}")
+    bins = validate_length(bins, "bins", minimum=2)
 
     values = as_array(close, "close")
     size = values.shape[0]

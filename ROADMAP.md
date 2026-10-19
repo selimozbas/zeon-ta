@@ -100,14 +100,21 @@ by `tests/test_examples.py`" rule the existing ones do.
   as genuinely open, with no single convention independent
   implementations/tutorials converge on. The same test that declines
   `STC`/`JMA`/`MAMA` applies here.
-- **MODWT (Maximal Overlap Discrete Wavelet Transform).** This project's
-  existing `pywt` dependency exposes `pywt.swt`, which is often described
-  as equivalent to MODWT — but `pywt`'s own documentation calls its
-  implementation only "closely related" to the published construction,
-  citing a stated difference, and additionally requires the input length
-  be a multiple of `2**level`, which does not fit this library's
-  arbitrary-length rolling-window contract. Declined rather than shipped
-  on an equivalence that couldn't be confirmed cleanly.
+- **MODWT as a per-bar band decomposition (Maximal Overlap Discrete
+  Wavelet Transform).** Not because the transform itself is in doubt:
+  `pywt.swt(norm=True, trim_approx=True)` was checked against Percival &
+  Walden's own MODWT pyramid algorithm (*Wavelet Methods for Time Series
+  Analysis*, 2000, §5.5), implemented independently from the book's
+  equations — its detail coefficients equal the MODWT's exactly up to a
+  circular shift and a sign flip (the "slightly different implementation"
+  `pywt`'s docs mention), and the per-level wavelet variance agrees to
+  ~1e-14, which is why `wavelet_variance()` already ships as a MODWT
+  wavelet-variance estimator. What blocks a *band output* indicator is
+  causality: a per-bar band value needs the coefficient time-aligned to
+  the current bar, and in a causal rolling window that last coefficient is
+  always one of the boundary-affected ones Percival & Walden exclude —
+  shipping it would mean inventing an alignment/boundary convention the
+  book doesn't give for this use.
 - **One-sided (causal) Hodrick-Prescott filter.** A state-space/Kalman
   reformulation that reduces to a causal HP filter is a real idea in the
   econometrics literature, but no single, independently cross-checked

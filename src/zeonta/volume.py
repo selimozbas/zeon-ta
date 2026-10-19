@@ -22,6 +22,7 @@ from ._core import (
     common_index,
     ema_values,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_non_negative,
     require_same_length,
@@ -32,6 +33,7 @@ from ._core import (
     wrap_series,
 )
 from .moving_averages import vwma
+from .statistics import _positive_or_nan
 
 __all__ = [
     "adl",
@@ -123,6 +125,11 @@ def obv(close: ArrayLike, volume: ArrayLike) -> pd.Series:
     accumulated OBV. Direction for the bar right after a gap is measured
     against the last *known* close, not the missing one, so OBV picks back up
     correctly once real data resumes.
+
+    OBV starts at ``0`` on bar 0 (StockCharts' convention). TA-Lib,
+    pandas-ta and ``ta`` start it at ``Volume[0]`` instead, so every value
+    here is offset from theirs by that constant — irrelevant to slope and
+    divergence, but the absolute levels do not match.
 
     Examples
     --------
@@ -270,8 +277,10 @@ def amihud_illiquidity(close: ArrayLike, volume: ArrayLike, length: int = 21) ->
     Notes
     -----
     A bar with zero dollar volume (no trade, or a zero close) is treated as
-    an undefined ratio (``NaN``) rather than an infinite one, so it makes
-    only the windows that still contain it ``NaN`` — the same
+    an undefined ratio (``NaN``) rather than an infinite one, and so is the
+    bar right after a non-positive close (its return from a price of ``0``
+    is undefined), so they make only the windows that still contain them
+    ``NaN`` — the same
     self-recovering behaviour every rolling-window indicator in this
     library has once the offending bar slides out of the window, rather
     than a division-by-zero value corrupting the series from that point on.
@@ -296,7 +305,7 @@ def amihud_illiquidity(close: ArrayLike, volume: ArrayLike, length: int = 21) ->
     """
     length = validate_length(length)
     require_aligned_index(close=close, volume=volume)
-    close_values = as_array(close, "close")
+    close_values = _positive_or_nan(as_array(close, "close"))
     volume_values = as_array(volume, "volume")
     require_same_length(close=close_values, volume=volume_values)
     require_non_negative(volume=volume_values)
@@ -358,6 +367,13 @@ def chaikin_oscillator(
     ValueError
         If ``volume`` contains a negative value, or if ``fast`` is not
         smaller than ``slow``.
+
+    Notes
+    -----
+    Both EMAs are seeded the way every EMA in this library is — with the SMA
+    of their first ``fast``/``slow`` ADL values — whereas TA-Lib's ``ADOSC``
+    seeds its EMAs from the first bar's ADL. Early values therefore differ
+    from TA-Lib's; once the seed has decayed the two are identical.
 
     Examples
     --------
@@ -794,7 +810,9 @@ def pvt(close: ArrayLike, volume: ArrayLike) -> pd.Series:
     pandas.Series
         Named ``PVT``. Never ``NaN`` — a running total, not a windowed
         statistic. The absolute level is arbitrary; only its slope and its
-        divergence from price are meaningful.
+        divergence from price are meaningful. A non-positive close is
+        treated like a missing one: neither the move into it nor the move
+        out of it (both undefined percentage changes) contributes.
 
     Examples
     --------
@@ -807,7 +825,7 @@ def pvt(close: ArrayLike, volume: ArrayLike) -> pd.Series:
     https://www.tradingview.com/support/solutions/43000502345-price-volume-trend-pvt/
     """
     require_aligned_index(close=close, volume=volume)
-    close_values = as_array(close, "close")
+    close_values = _positive_or_nan(as_array(close, "close"))
     volume_values = as_array(volume, "volume")
     require_same_length(close=close_values, volume=volume_values)
     require_non_negative(volume=volume_values)
@@ -833,14 +851,18 @@ def _volume_conditioned_index(close: np.ndarray, volume: np.ndarray, *, rises: b
     Starts at ``1000`` (StockCharts' convention); on a bar where *volume*
     moved in the direction *rises* asks for relative to the bar before it,
     scales by that bar's percentage price change; otherwise carries the
-    previous value forward unchanged.
+    previous value forward unchanged. A missing or non-positive close on
+    either side of a bar also carries the value forward: a percentage change
+    to or from a price of ``0`` is undefined, and applying the ``-100%`` move
+    *into* a zero close would pin the index at ``0`` for good.
     """
+    close = _positive_or_nan(close)
     size = close.shape[0]
     result = np.full(size, np.nan, dtype="float64")
     result[0] = 1000.0
     for i in range(1, size):
         moved = volume[i] > volume[i - 1] if rises else volume[i] < volume[i - 1]
-        if not moved or close[i - 1] == 0.0 or not np.isfinite(close[i - 1] + close[i]):
+        if not moved or not np.isfinite(close[i - 1] + close[i]):
             result[i] = result[i - 1]
         else:
             result[i] = result[i - 1] * (1.0 + (close[i] - close[i - 1]) / close[i - 1])
@@ -876,7 +898,9 @@ def nvi(close: ArrayLike, volume: ArrayLike) -> pd.Series:
     -------
     pandas.Series
         Named ``NVI``, starting at ``1000``. Never ``NaN`` past the first
-        bar — a running index, not a windowed statistic.
+        bar — a running index, not a windowed statistic. A bar moving to or
+        from a missing or non-positive close carries the index forward
+        unchanged.
 
     Examples
     --------
@@ -925,7 +949,9 @@ def pvi(close: ArrayLike, volume: ArrayLike) -> pd.Series:
     -------
     pandas.Series
         Named ``PVI``, starting at ``1000``. Never ``NaN`` past the first
-        bar — a running index, not a windowed statistic.
+        bar — a running index, not a windowed statistic. A bar moving to or
+        from a missing or non-positive close carries the index forward
+        unchanged.
 
     Examples
     --------
@@ -988,7 +1014,8 @@ def klinger_volume_oscillator(
         Series of equal length.
     fast, slow:
         EMA periods for the volume force. Klinger's own commonly cited
-        defaults are ``34`` and ``55``.
+        defaults are ``34`` and ``55``. ``fast`` must be smaller than
+        ``slow``.
     signal_length:
         EMA period for the signal line. Klinger's own default is ``13``.
 
@@ -996,7 +1023,15 @@ def klinger_volume_oscillator(
     -------
     pandas.DataFrame
         Columns ``KVO_{fast}_{slow}`` and ``KVOs_{fast}_{slow}`` (the
-        signal line).
+        signal line). A non-default ``signal_length`` is appended to both
+        columns (``KVO_34_55_signal_length=10``) so two calls never share
+        column names.
+
+    Raises
+    ------
+    ValueError
+        If ``volume`` contains a negative value, or if ``fast`` is not
+        smaller than ``slow``.
 
     Examples
     --------
@@ -1016,6 +1051,8 @@ def klinger_volume_oscillator(
     fast = validate_length(fast, "fast")
     slow = validate_length(slow, "slow")
     signal_length = validate_length(signal_length, "signal_length")
+    if fast >= slow:
+        raise ValueError(f"'fast' must be smaller than 'slow', got fast={fast}, slow={slow}")
     require_aligned_index(high=high, low=low, close=close, volume=volume)
     high_values = as_array(high, "high")
     low_values = as_array(low, "low")
@@ -1067,7 +1104,8 @@ def klinger_volume_oscillator(
     result = short_ema - long_ema
     signal = ema_values(result, signal_length)
 
-    order = [f"KVO_{fast}_{slow}", f"KVOs_{fast}_{slow}"]
+    suffix = f"{fast}_{slow}" + param_suffix(("signal_length", signal_length, 13))
+    order = [f"KVO_{suffix}", f"KVOs_{suffix}"]
     return wrap_frame(
         dict(zip(order, (result, signal), strict=True)),
         common_index(high, low, close, volume),
@@ -1176,7 +1214,9 @@ def vwmacd(
     representative of moves that traded heavily, rather than treating a
     thin, quiet bar the same as a heavily-traded one the way plain MACD
     does. The signal line stays a plain EMA — the MACD line itself
-    already carries the volume weighting.
+    already carries the volume weighting. pandas-ta's ``vwmacd`` instead
+    smooths the signal line with a VWMA, so its signal and histogram
+    columns differ from these even though the MACD line itself matches.
 
     Parameters
     ----------

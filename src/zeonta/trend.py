@@ -12,16 +12,18 @@ vectorised trick.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
+from pandas.tseries.offsets import BaseOffset
 
 from ._core import (
     ArrayLike,
     Number,
     as_array,
     common_index,
-    first_full_window,
     indicator,
     require_aligned_index,
     require_same_length,
@@ -83,6 +85,57 @@ def _supertrend_price_source(
     else:  # pragma: no cover - defensive; supertrend() already validates source
         raise ValueError(f"'source' must be one of {_SUPERTREND_SOURCES}, got {source!r}")
     return result
+
+
+def _supertrend_kernel(
+    basic_upper: np.ndarray, basic_lower: np.ndarray, close: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ratchet the basic bands into SuperTrend's ``(line, direction)`` arrays.
+
+    Pure array-in/array-out: all validation, price-source selection and ATR
+    work happens in :func:`supertrend`. A bar is *valid* when its basic
+    upper/lower band and its close are all finite; the first valid bar seeds
+    the system (direction ``+1``, line on the lower band) and every invalid
+    bar is skipped entirely — left ``NaN``, with every piece of state frozen —
+    so the next valid bar continues exactly as if the gap bar had never
+    appeared, rather than ratcheting against (or flipping on) a NaN
+    comparison that silently reads ``False``.
+    """
+    line = np.full(close.shape[0], np.nan, dtype="float64")
+    direction = np.full(close.shape[0], np.nan, dtype="float64")
+    valid = np.flatnonzero(np.isfinite(basic_upper) & np.isfinite(basic_lower) & np.isfinite(close))
+    if valid.size == 0:
+        return line, direction
+
+    # State is carried in scalars rather than read back from bar i-1, so a gap
+    # bar between two valid bars can never poison it — the same pattern
+    # _psar_kernel() uses for the same reason.
+    start = valid[0]
+    upper = basic_upper[start]
+    lower = basic_lower[start]
+    trend = 1.0
+    prior_close = close[start]
+    direction[start] = trend
+    line[start] = lower
+
+    for i in valid[1:]:
+        # The upper band ratchets down; it may only widen once price closes above it.
+        if basic_upper[i] < upper or prior_close > upper:
+            upper = basic_upper[i]
+        # The lower band ratchets up; it may only widen once price closes below it.
+        if basic_lower[i] > lower or prior_close < lower:
+            lower = basic_lower[i]
+
+        if trend > 0:
+            trend = -1.0 if close[i] < lower else 1.0
+        else:
+            trend = 1.0 if close[i] > upper else -1.0
+
+        direction[i] = trend
+        line[i] = lower if trend > 0 else upper
+        prior_close = close[i]
+
+    return line, direction
 
 
 @indicator(
@@ -175,89 +228,18 @@ def supertrend(
     close_values = as_array(close, "close")
     open_values = as_array(open, "open") if open is not None else None
     if open_values is not None:
-        size = require_same_length(
-            high=high_values, low=low_values, close=close_values, open=open_values
-        )
+        require_same_length(high=high_values, low=low_values, close=close_values, open=open_values)
     else:
-        size = require_same_length(high=high_values, low=low_values, close=close_values)
+        require_same_length(high=high_values, low=low_values, close=close_values)
 
     ranges = wilder_values(_true_range_values(high_values, low_values, close_values), length)
     midpoint = _supertrend_price_source(source, high_values, low_values, close_values, open_values)
-    basic_upper = midpoint + factor * ranges
-    basic_lower = midpoint - factor * ranges
-
-    line = np.full(size, np.nan, dtype="float64")
-    direction = np.full(size, np.nan, dtype="float64")
-    final_upper = np.full(size, np.nan, dtype="float64")
-    final_lower = np.full(size, np.nan, dtype="float64")
-
-    def valid(i: int) -> bool:
-        return bool(
-            np.isfinite(basic_upper[i])
-            and np.isfinite(basic_lower[i])
-            and np.isfinite(close_values[i])
-        )
-
-    start = first_full_window(ranges, 1)
-    while start >= 0 and not valid(start):
-        start += 1
-        if start >= size:
-            start = -1
-
-    if start < 0:
-        columns = (line, direction, line.copy(), line.copy())
-    else:
-        final_upper[start] = basic_upper[start]
-        final_lower[start] = basic_lower[start]
-        direction[start] = 1.0
-        line[start] = final_lower[start]
-
-        # Tracked separately from final_upper[i-1]/final_lower[i-1]/... rather
-        # than indexed directly, so a gap bar (whose midpoint/close is NaN)
-        # never poisons the state the next valid bar resumes from — the same
-        # pattern parabolic_sar() uses for the same reason.
-        state_upper = final_upper[start]
-        state_lower = final_lower[start]
-        state_direction = direction[start]
-        state_close = close_values[start]
-
-        for i in range(start + 1, size):
-            if not valid(i):
-                # A missing high/low/close means nothing about today is
-                # knowable; leave this bar NaN and freeze every piece of
-                # state so the next valid bar continues exactly as if the
-                # gap bar had never appeared, rather than ratcheting against
-                # (or flipping on) a NaN comparison that silently reads False.
-                continue
-
-            # The upper band ratchets down; it may only widen once price closes above it.
-            final_upper[i] = (
-                basic_upper[i]
-                if (basic_upper[i] < state_upper or state_close > state_upper)
-                else state_upper
-            )
-            # The lower band ratchets up; it may only widen once price closes below it.
-            final_lower[i] = (
-                basic_lower[i]
-                if (basic_lower[i] > state_lower or state_close < state_lower)
-                else state_lower
-            )
-
-            if state_direction > 0:
-                direction[i] = -1.0 if close_values[i] < final_lower[i] else 1.0
-            else:
-                direction[i] = 1.0 if close_values[i] > final_upper[i] else -1.0
-
-            line[i] = final_lower[i] if direction[i] > 0 else final_upper[i]
-
-            state_upper = final_upper[i]
-            state_lower = final_lower[i]
-            state_direction = direction[i]
-            state_close = close_values[i]
-
-        long_line = np.where(direction > 0, line, np.nan)
-        short_line = np.where(direction < 0, line, np.nan)
-        columns = (line, direction, long_line, short_line)
+    line, direction = _supertrend_kernel(
+        midpoint + factor * ranges, midpoint - factor * ranges, close_values
+    )
+    long_line = np.where(direction > 0, line, np.nan)
+    short_line = np.where(direction < 0, line, np.nan)
+    columns = (line, direction, long_line, short_line)
 
     suffix = f"{length}_{factor}" if source == "hl2" else f"{length}_{factor}_{source}"
     order = [f"SUPERT_{suffix}", f"SUPERTd_{suffix}", f"SUPERTl_{suffix}", f"SUPERTs_{suffix}"]
@@ -428,6 +410,17 @@ def ichimoku(
         (so it concatenates directly onto a date-indexed chart); otherwise it
         falls back to a plain integer continuation of the input's length.
 
+    Warning
+    -------
+    ``ICS`` (Chikou) is look-ahead information. Row ``t`` holds
+    ``close[t + displacement]`` — a price that has not printed yet at bar
+    ``t`` — so it must never be used as a signal at bar ``t`` in a backtest,
+    even though it sits in the same frame as the causal ``ITS``/``IKS``/
+    ``ISA``/``ISB`` columns. Its last ``displacement`` rows are ``NaN`` for
+    the same reason. To compare today's close with the price ``displacement``
+    bars ago (the usual Chikou reading) without peeking, compare ``close``
+    with ``close.shift(displacement)`` instead.
+
     Examples
     --------
     >>> import zeonta
@@ -518,11 +511,17 @@ def _forward_index(index: pd.Index | None, size: int, count: int) -> pd.Index:
 
     A ``DatetimeIndex`` with a regular frequency continues as real future
     dates, so the forward cloud can be concatenated onto a date-indexed chart
-    directly. Anything else (no index, or a frequency that cannot be inferred
-    from as few as two bars) falls back to a plain integer continuation.
+    directly. Anything else (no index, an irregular index, or one too short
+    for :func:`pandas.infer_freq` — which *raises* rather than returning
+    ``None`` below three dates) falls back to a plain integer continuation.
     """
     if isinstance(index, pd.DatetimeIndex) and size >= 2:
-        freq = index.freq or pd.infer_freq(index)
+        freq: BaseOffset | str | None = index.freq
+        if freq is None:
+            try:
+                freq = pd.infer_freq(index)
+            except ValueError:
+                freq = None
         if freq is not None:
             start = index[-1] + pd.tseries.frequencies.to_offset(freq)
             return pd.date_range(start=start, periods=count, freq=freq)
@@ -583,6 +582,109 @@ def donchian(high: ArrayLike, low: ArrayLike, length: int = 20) -> pd.DataFrame:
     )
 
 
+@dataclass(slots=True)
+class _PsarState:
+    """Everything Parabolic SAR carries from one valid bar to the next.
+
+    ``prior_high``/``prior_low`` are the last two *valid* bars' highs/lows,
+    oldest first — kept as their own rolling pair rather than indexing
+    ``i-1``/``i-2`` directly, so a gap bar (whose high/low is NaN) is simply
+    never a candidate for the boundary clamp.
+    """
+
+    trend_up: bool
+    sar: float
+    extreme: float
+    af: float
+    prior_high: tuple[float, float]
+    prior_low: tuple[float, float]
+    af0: float
+    step: float
+    af_max: float
+
+    def advance(self, high: float, low: float) -> None:
+        """Move the state forward by one valid bar with this *high*/*low*.
+
+        On a reversal the new SAR starts from the old extreme point but is
+        clamped to the far side of both the previous valid bar's and this
+        bar's own range — ``max(EP, prior high, high)`` on a flip to short,
+        ``min(EP, prior low, low)`` on a flip to long. Without that clamp an
+        outside bar (one that breaks the SAR *and* prints a new extreme) would
+        leave the fresh stop inside the very bar that triggered it.
+        """
+        if self.trend_up:
+            candidate = self.sar + self.af * (self.extreme - self.sar)
+            candidate = min(candidate, *self.prior_low)
+            if low < candidate:
+                self.trend_up = False
+                candidate = max(self.extreme, self.prior_high[1], high)
+                self.extreme = low
+                self.af = self.af0
+            elif high > self.extreme:
+                self.extreme = high
+                self.af = min(self.af + self.step, self.af_max)
+        else:
+            candidate = self.sar - self.af * (self.sar - self.extreme)
+            candidate = max(candidate, *self.prior_high)
+            if high > candidate:
+                self.trend_up = True
+                candidate = min(self.extreme, self.prior_low[1], low)
+                self.extreme = high
+                self.af = self.af0
+            elif low < self.extreme:
+                self.extreme = low
+                self.af = min(self.af + self.step, self.af_max)
+
+        self.sar = candidate
+        self.prior_low = (self.prior_low[1], low)
+        self.prior_high = (self.prior_high[1], high)
+
+
+def _psar_kernel(
+    high: np.ndarray, low: np.ndarray, af0: float, step: float, af_max: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run Parabolic SAR over raw arrays, returning ``(sar, direction)``.
+
+    Pure array-in/array-out: parameter validation and index handling happen in
+    :func:`parabolic_sar`. A bar is *valid* when both its high and low are
+    finite. The system bootstraps from the first two *consecutive* valid bars
+    (a gap before that point simply delays the first value, like any other
+    warm-up); after that, an invalid bar is left ``NaN`` and skipped without
+    touching any state, so the next valid bar picks up exactly where the last
+    valid one left off rather than computing a silently wrong number from a
+    comparison against NaN.
+    """
+    sar = np.full(high.shape[0], np.nan, dtype="float64")
+    direction = np.full(high.shape[0], np.nan, dtype="float64")
+    valid = np.isfinite(high) & np.isfinite(low)
+    pairs = np.flatnonzero(valid[:-1] & valid[1:])
+    if pairs.size == 0:
+        return sar, direction
+
+    seed = pairs[0] + 1
+    trend_up = bool(high[seed] + low[seed] >= high[seed - 1] + low[seed - 1])
+    state = _PsarState(
+        trend_up=trend_up,
+        sar=low[seed - 1] if trend_up else high[seed - 1],
+        extreme=high[seed] if trend_up else low[seed],
+        af=af0,
+        prior_high=(high[seed - 1], high[seed]),
+        prior_low=(low[seed - 1], low[seed]),
+        af0=af0,
+        step=step,
+        af_max=af_max,
+    )
+    sar[seed] = state.sar
+    direction[seed] = 1.0 if trend_up else -1.0
+
+    for i in seed + 1 + np.flatnonzero(valid[seed + 1 :]):
+        state.advance(high[i], low[i])
+        sar[i] = state.sar
+        direction[i] = 1.0 if state.trend_up else -1.0
+
+    return sar, direction
+
+
 @indicator(
     category="trend",
     summary="Trailing stop-and-reverse dots that accelerate the longer a trend runs.",
@@ -611,7 +713,12 @@ def parabolic_sar(
     above the prior two bars' lows in an uptrend, nor below the prior two
     bars' highs in a downtrend; a reversal fires the moment price crosses the
     (clamped) SAR, at which point SAR jumps to the old EP, AF resets to
-    ``start``, and a fresh EP starts tracking the new direction.
+    ``start``, and a fresh EP starts tracking the new direction. That
+    reversal SAR is itself clamped to the far side of the reversal bar and
+    the bar before it — ``max(EP, prior high, high)`` on a flip to short,
+    ``min(EP, prior low, low)`` on a flip to long — so an outside bar that
+    breaks the SAR *and* prints a new extreme never leaves the new stop
+    sitting inside its own range.
 
     Parameters
     ----------
@@ -653,6 +760,16 @@ def parabolic_sar(
     extreme point and trend direction untouched, so the next valid bar
     continues exactly as if the gap bar had never appeared.
 
+    The reversal-bar clamp matches TA-Lib's ``SAR`` and pandas-ta's
+    ``psar``. Two deliberate differences from TA-Lib remain: TA-Lib reverses
+    when price merely *touches* the SAR (``low <= SAR`` / ``high >= SAR``),
+    where this implementation requires a strict cross (``<`` / ``>``); and
+    TA-Lib seeds the first direction from bar 1's directional movement
+    (short when its ``-DM`` is positive, i.e. the down-move beats the
+    up-move) rather than the midpoint comparison above. So the first few
+    bars, and any bar whose low/high lands exactly on the SAR, can differ
+    from TA-Lib; elsewhere the two agree.
+
     Like :func:`supertrend`, this is a trailing stop with no opinion about
     trend strength, and whipsaws in a range as the acceleration factor keeps
     resetting to ``start``. Unlike SuperTrend it actively accelerates the
@@ -680,76 +797,9 @@ def parabolic_sar(
     require_aligned_index(high=high, low=low)
     high_values = as_array(high, "high")
     low_values = as_array(low, "low")
-    size = require_same_length(high=high_values, low=low_values)
+    require_same_length(high=high_values, low=low_values)
 
-    sar = np.full(size, np.nan, dtype="float64")
-    direction = np.full(size, np.nan, dtype="float64")
-
-    def valid(i: int) -> bool:
-        return bool(np.isfinite(high_values[i]) and np.isfinite(low_values[i]))
-
-    # Bootstrap from the first two *consecutive* valid bars — a gap before
-    # that point simply delays the first SAR value, same as any other
-    # warm-up. A bar missing high/low never touches state (see below), so
-    # this scan finds wherever the data actually starts being usable.
-    seed = -1
-    for i in range(1, size):
-        if valid(i - 1) and valid(i):
-            seed = i
-            break
-
-    if seed >= 0:
-        trend_up = bool(
-            high_values[seed] + low_values[seed] >= high_values[seed - 1] + low_values[seed - 1]
-        )
-        extreme = high_values[seed] if trend_up else low_values[seed]
-        af = af0
-        prior_sar = low_values[seed - 1] if trend_up else high_values[seed - 1]
-        sar[seed] = prior_sar
-        direction[seed] = 1.0 if trend_up else -1.0
-        # The last two *valid* bars' low/high, for the boundary clamp — kept
-        # as their own rolling pair rather than indexing i-1/i-2 directly, so
-        # a gap bar (whose high/low is NaN) is simply never a candidate.
-        prior_low = (low_values[seed - 1], low_values[seed])
-        prior_high = (high_values[seed - 1], high_values[seed])
-
-        for i in range(seed + 1, size):
-            if not valid(i):
-                # No high/low means nothing about today is knowable; freeze
-                # every piece of state so the next valid bar picks up exactly
-                # where the last valid one left off, rather than computing a
-                # silently wrong number from a comparison against NaN.
-                continue
-
-            if trend_up:
-                candidate = prior_sar + af * (extreme - prior_sar)
-                candidate = min(candidate, *prior_low)
-                if low_values[i] < candidate:
-                    trend_up = False
-                    candidate = extreme
-                    extreme = low_values[i]
-                    af = af0
-                elif high_values[i] > extreme:
-                    extreme = high_values[i]
-                    af = min(af + step, af_max)
-            else:
-                candidate = prior_sar - af * (prior_sar - extreme)
-                candidate = max(candidate, *prior_high)
-                if high_values[i] > candidate:
-                    trend_up = True
-                    candidate = extreme
-                    extreme = high_values[i]
-                    af = af0
-                elif low_values[i] < extreme:
-                    extreme = low_values[i]
-                    af = min(af + step, af_max)
-
-            sar[i] = candidate
-            direction[i] = 1.0 if trend_up else -1.0
-            prior_sar = candidate
-            prior_low = (prior_low[1], low_values[i])
-            prior_high = (prior_high[1], high_values[i])
-
+    sar, direction = _psar_kernel(high_values, low_values, af0, step, af_max)
     long_line = np.where(direction > 0, sar, np.nan)
     short_line = np.where(direction < 0, sar, np.nan)
 
@@ -1112,8 +1162,22 @@ def choppiness_index(
     zigzags back and forth, the sum of individual bar ranges greatly
     exceeds the net window range (a lot of motion, little net progress) —
     when price trends cleanly in one direction, the two stay close to
-    each other (each bar's range adds directly to the net move). Bounded
-    to ``[0, 100]`` by construction.
+    each other (each bar's range adds directly to the net move).
+
+    The value never drops below ``0`` (consecutive True Ranges overlap at
+    each prior close, so together they always span at least the window's
+    high-low range), and on ordinary data it stays within ``[0, 100]`` —
+    but ``100`` is **not** a hard ceiling. The window's *oldest* bar has its
+    True Range measured from the close *before* the window, which can sit
+    outside ``HighestHigh(n) - LowestLow(n)`` entirely; a large gap into an
+    otherwise tight window then pushes ``Sum(TrueRange, n)`` past
+    ``n * (HighestHigh - LowestLow)`` and the index above ``100`` (a gap
+    down from ``109.5`` into fourteen ``100.0``-``100.5`` bars reads about
+    ``131`` at ``length=14``; a gap into a window with *zero* high-low
+    range reads ``inf``, while a window flat in every respect is ``NaN``).
+    The output is not clipped — that would
+    silently change the published formula — so treat readings above ``100``
+    as "gap-dominated window" rather than "even choppier than 100".
 
     Parameters
     ----------

@@ -466,3 +466,31 @@ def test_vwmacd_histogram_is_line_minus_signal() -> None:
 def test_vwmacd_rejects_fast_not_smaller_than_slow() -> None:
     with pytest.raises(ValueError, match="'fast' must be smaller than 'slow'"):
         zeonta.vwmacd([1.0] * 10, [100.0] * 10, fast=10, slow=10)
+
+
+@pytest.mark.parametrize(("fast", "slow"), [(55, 34), (34, 34)])
+def test_klinger_volume_oscillator_rejects_fast_not_smaller_than_slow(
+    ohlcv: pd.DataFrame, fast: int, slow: int
+) -> None:
+    """Used to be accepted silently, unlike the 7 sibling fast/slow indicators."""
+    with pytest.raises(ValueError, match="'fast' must be smaller than 'slow'"):
+        zeonta.klinger_volume_oscillator(
+            ohlcv["high"], ohlcv["low"], ohlcv["close"], ohlcv["volume"], fast=fast, slow=slow
+        )
+
+
+def test_klinger_signal_length_is_appended_only_when_non_default(ohlcv: pd.DataFrame) -> None:
+    """signal_length changed the KVOs values but not the column names, so two
+    calls concatenated silently produced duplicate columns."""
+    args = (ohlcv["high"], ohlcv["low"], ohlcv["close"], ohlcv["volume"])
+    default = zeonta.klinger_volume_oscillator(*args)
+    explicit = zeonta.klinger_volume_oscillator(*args, signal_length=13)
+    assert list(default.columns) == list(explicit.columns) == ["KVO_34_55", "KVOs_34_55"]
+    other = zeonta.klinger_volume_oscillator(*args, signal_length=10)
+    assert list(other.columns) == ["KVO_34_55_signal_length=10", "KVOs_34_55_signal_length=10"]
+    combined = pd.concat([default, other], axis=1)
+    assert not combined.columns.duplicated().any()
+    assert not np.allclose(
+        default.iloc[:, 1].to_numpy(), other.iloc[:, 1].to_numpy(), equal_nan=True
+    )
+    assert zeonta.role(other, "signal").name == "KVOs_34_55_signal_length=10"

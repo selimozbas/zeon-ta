@@ -24,6 +24,7 @@ import ast
 import inspect
 import sys
 import textwrap
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -246,8 +247,7 @@ why.
 ## Why another TA library
 
 - **Broad on purpose.** {count} indicators across {categories} categories
-  (moving averages, oscillators, volatility, trend, volume, statistics)
-  — not just the popular dozen.
+  ({category_names}) — not just the popular dozen.
 - **Classic and modern, both formula-verified.** Every indicator — whether
   it is RSI or a MODWT wavelet-variance decomposition — cites what its
   formula was checked against, and a proposed indicator with no single
@@ -262,9 +262,11 @@ why.
   routes to the exact same code — verified equal by tests, not by convention.
 - **Documented honestly.** Every indicator's page states its pitfalls, including
   where an output contains look-ahead information and what to do about it.
-- **Measured, not assumed, performance.** Every indicator is benchmarked at up
-  to 1M bars, with real numbers and methodology in [BENCHMARKS.md](BENCHMARKS.md)
-  — most complete in low milliseconds even at that size.
+- **Measured, not assumed, performance.** Every indicator is benchmarked, with
+  real numbers and methodology in [BENCHMARKS.md](BENCHMARKS.md): the 131
+  single-pass indicators up to 1M bars (all linear, all under 13 ms at 10k
+  bars), the 14 window-refitting ones (entropy, fractal, regime models) up to
+  100k bars with their real cost listed separately.
 
 ## Install
 
@@ -380,6 +382,10 @@ def render_readme() -> str:
     return README.format(
         count=len(list(iter_specs())),
         categories=len({spec.category for spec in iter_specs()}),
+        category_names=", ".join(
+            name.replace("_", " ")
+            for name, _ in Counter(spec.category for spec in iter_specs()).most_common()
+        ),
         pages_url=PAGES_URL,
     )
 

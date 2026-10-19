@@ -100,7 +100,7 @@ def test_bbands_percent_b_is_one_at_the_upper_band(ohlcv: pd.DataFrame) -> None:
 
 def test_bbands_sample_deviation_is_wider_than_population(ohlcv: pd.DataFrame) -> None:
     population = zeonta.bbands(ohlcv["close"], ddof=0)["BBU_20_2.0"].iloc[-1]
-    sample = zeonta.bbands(ohlcv["close"], ddof=1)["BBU_20_2.0"].iloc[-1]
+    sample = zeonta.bbands(ohlcv["close"], ddof=1)["BBU_20_2.0_ddof=1"].iloc[-1]
     assert sample > population
 
 
@@ -238,7 +238,7 @@ def test_wavelet_variance_is_near_zero_on_a_flat_series() -> None:
 
 def test_wavelet_variance_columns_are_named_by_level() -> None:
     result = zeonta.wavelet_variance([1.0] * 32, window=16, level=3)
-    assert list(result.columns) == ["WVAR_1", "WVAR_2", "WVAR_3"]
+    assert list(result.columns) == ["WVAR_1_window=16", "WVAR_2_window=16", "WVAR_3_window=16"]
 
 
 def test_wavelet_variance_rejects_a_window_not_a_multiple_of_2_pow_level() -> None:
@@ -676,3 +676,97 @@ def test_yang_zhang_volatility_is_zero_when_every_bar_is_identical() -> None:
 def test_yang_zhang_volatility_rejects_length_below_two() -> None:
     with pytest.raises(ValueError, match="must be >="):
         zeonta.yang_zhang_volatility([1.0, 2.0], [2.0, 3.0], [1.0, 2.0], [1.5, 2.5], length=1)
+
+
+# --- output-name collisions: every value-affecting parameter reaches the name --
+
+
+def _assert_distinct_and_different(first: pd.DataFrame, second: pd.DataFrame) -> None:
+    combined = pd.concat([first, second], axis=1)
+    assert not combined.columns.duplicated().any()
+    assert not np.allclose(first.to_numpy(), second.to_numpy(), equal_nan=True)
+
+
+def test_keltner_atr_length_is_appended_only_when_non_default(ohlcv: pd.DataFrame) -> None:
+    """atr_length=10 and 20 used to both name their columns KCL_20_2.0 while the
+    band values differed — concatenating the two calls silently duplicated names."""
+    high, low, close = ohlcv["high"], ohlcv["low"], ohlcv["close"]
+    default = zeonta.keltner(high, low, close)
+    assert list(zeonta.keltner(high, low, close, atr_length=10).columns) == list(default.columns)
+    assert list(default.columns) == ["KCL_20_2.0", "KCM_20_2.0", "KCU_20_2.0"]
+    other = zeonta.keltner(high, low, close, atr_length=20)
+    assert list(other.columns) == [
+        "KCL_20_2.0_atr_length=20",
+        "KCM_20_2.0_atr_length=20",
+        "KCU_20_2.0_atr_length=20",
+    ]
+    _assert_distinct_and_different(default, other)
+    assert zeonta.role(other, "upper").name == "KCU_20_2.0_atr_length=20"
+
+
+def test_bbands_ddof_is_appended_only_when_non_default(ohlcv: pd.DataFrame) -> None:
+    default = zeonta.bbands(ohlcv["close"])
+    assert list(zeonta.bbands(ohlcv["close"], ddof=0).columns) == list(default.columns)
+    assert next(iter(default.columns)) == "BBL_20_2.0"
+    sample = zeonta.bbands(ohlcv["close"], ddof=1)
+    assert list(sample.columns) == [
+        f"{prefix}_20_2.0_ddof=1" for prefix in ("BBL", "BBM", "BBU", "BBB", "BBP")
+    ]
+    _assert_distinct_and_different(default, sample)
+    assert zeonta.role(sample, "percent_b").name == "BBP_20_2.0_ddof=1"
+
+
+def test_accbands_c_is_appended_only_when_non_default(ohlcv: pd.DataFrame) -> None:
+    high, low, close = ohlcv["high"], ohlcv["low"], ohlcv["close"]
+    default = zeonta.accbands(high, low, close)
+    assert list(zeonta.accbands(high, low, close, c=4.0).columns) == list(default.columns)
+    assert list(default.columns) == ["ACCBL_20", "ACCBM_20", "ACCBU_20"]
+    other = zeonta.accbands(high, low, close, c=3)
+    assert list(other.columns) == ["ACCBL_20_c=3.0", "ACCBM_20_c=3.0", "ACCBU_20_c=3.0"]
+    _assert_distinct_and_different(default, other)
+    assert zeonta.role(other, "lower").name == "ACCBL_20_c=3.0"
+
+
+def test_wavelet_variance_window_and_wavelet_are_appended_only_when_non_default(
+    ohlcv: pd.DataFrame,
+) -> None:
+    """Every call used to name its columns just WVAR_1..WVAR_level, whatever
+    window or wavelet produced them."""
+    close = ohlcv["close"]
+    default = zeonta.wavelet_variance(close)
+    assert list(default.columns) == [f"WVAR_{k}" for k in range(1, 6)]
+    explicit = zeonta.wavelet_variance(close, window=64, wavelet="db4", level=5)
+    assert list(explicit.columns) == list(default.columns)
+    by_window = zeonta.wavelet_variance(close, window=96)
+    by_wavelet = zeonta.wavelet_variance(close, wavelet="haar")
+    both = zeonta.wavelet_variance(close, window=96, wavelet="haar")
+    assert next(iter(by_window.columns)) == "WVAR_1_window=96"
+    assert next(iter(by_wavelet.columns)) == "WVAR_1_wavelet=haar"
+    assert next(iter(both.columns)) == "WVAR_1_window=96_wavelet=haar"
+    for other in (by_window, by_wavelet, both):
+        _assert_distinct_and_different(default, other)
+    # Any non-default wavelet is named, even one that happens to give equal values.
+    sym4 = zeonta.wavelet_variance(close, wavelet="sym4")
+    assert next(iter(sym4.columns)) == "WVAR_1_wavelet=sym4"
+
+
+def test_wavelet_variance_level_does_not_change_a_shared_band() -> None:
+    """Why ``level`` is deliberately not in the name: WVAR_k is identical for
+    every level >= k (the SWT is a cascade), so it only sets the column count."""
+    noisy = np.cumsum(np.random.default_rng(3).normal(size=80)) + 100.0
+    shallow = zeonta.wavelet_variance(noisy, window=64, level=2)
+    deep = zeonta.wavelet_variance(noisy, window=64, level=5)
+    pd.testing.assert_frame_equal(shallow, deep[["WVAR_1", "WVAR_2"]])
+
+
+@pytest.mark.parametrize("bad_level", [True, "14", 2.0])
+def test_wavelet_variance_rejects_a_non_integer_level(bad_level: object) -> None:
+    """level=True used to be accepted as 1, and level="14" raised a raw TypeError
+    from comparing a str to an int."""
+    with pytest.raises(ValueError, match="'level' must be an integer"):
+        zeonta.wavelet_variance(list(range(64)), level=bad_level)
+
+
+def test_wavelet_variance_window_error_names_pywt_swt_not_the_modwt() -> None:
+    with pytest.raises(ValueError, match=r"required by pywt\.swt"):
+        zeonta.wavelet_variance(list(range(40)), window=30, level=3)

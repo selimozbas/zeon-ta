@@ -483,8 +483,9 @@ def _efficiency_ratio_values(values: np.ndarray, length: int) -> np.ndarray:
         net_change[length:] = np.abs(values[length:] - values[:-length])
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        efficiency = net_change / volatility
-    return np.where(volatility == 0.0, 0.0, efficiency)
+        ratio = net_change / volatility
+    efficiency: np.ndarray = np.where(volatility == 0.0, 0.0, ratio)
+    return efficiency
 
 
 @indicator(

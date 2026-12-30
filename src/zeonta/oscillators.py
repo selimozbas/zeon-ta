@@ -822,8 +822,9 @@ def ultimate_oscillator(
         sum_bp[1:] = rolling_sum(buying_pressure[1:], length)
         sum_tr[1:] = rolling_sum(true_range[1:], length)
         with np.errstate(divide="ignore", invalid="ignore"):
-            result = sum_bp / sum_tr
-        return np.where(np.isfinite(sum_tr) & (sum_tr == 0.0), 0.0, result)
+            ratio = sum_bp / sum_tr
+        result: np.ndarray = np.where(np.isfinite(sum_tr) & (sum_tr == 0.0), 0.0, ratio)
+        return result
 
     avg_fast = average(fast)
     avg_medium = average(medium)

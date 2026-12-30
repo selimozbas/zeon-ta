@@ -65,8 +65,9 @@ def _money_flow_multiplier(high: np.ndarray, low: np.ndarray, close: np.ndarray)
     """
     span = high - low
     with np.errstate(divide="ignore", invalid="ignore"):
-        multiplier = ((close - low) - (high - close)) / span
-    return np.where(span == 0.0, 0.0, multiplier)
+        ratio = ((close - low) - (high - close)) / span
+    multiplier: np.ndarray = np.where(span == 0.0, 0.0, ratio)
+    return multiplier
 
 
 def _adl_values(

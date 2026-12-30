@@ -1092,7 +1092,8 @@ def _sqrt_of_nonnegative_mean(per_bar: np.ndarray, length: int) -> np.ndarray:
     mean = rolling_mean(per_bar, length)
     with np.errstate(invalid="ignore"):
         result = np.where(mean >= 0.0, 100.0 * np.sqrt(mean), np.nan)
-    return np.where(np.isnan(mean), np.nan, result)
+    masked: np.ndarray = np.where(np.isnan(mean), np.nan, result)
+    return masked
 
 
 @indicator(

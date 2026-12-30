@@ -49,6 +49,12 @@ another name: `DISPARITY` (`bias`), `CMOU` (`cmo`), `ULCER_ROLL`
 (`ulcer_index`), `SWMA` (`trima(4)`), `MIDPRICE`/`MIDPOINT` (`donchian`'s
 middle line), `STOCHF` (`stoch(smooth_k=1)`) and `TSF` (`linreg`).
 
+### Fixed
+
+- **`ichimoku`** no longer emits a deprecation warning on pandas 3.1, whose
+  `infer_freq` is changing its return type. Values are unchanged. The test
+  suite and type checks now also pass on NumPy 2.6, pandas 3.1 and mypy 2.5.
+
 ## [0.3.8] - 2026-10-19
 
 A second, broader review: every indicator's output cross-checked against

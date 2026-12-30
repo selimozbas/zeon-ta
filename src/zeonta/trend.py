@@ -12,6 +12,7 @@ vectorised trick.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -75,19 +76,19 @@ def _supertrend_price_source(
     open_: np.ndarray | None,
 ) -> np.ndarray:
     """The midpoint `supertrend()`'s bands are built around, per *source*."""
-    result: np.ndarray
     if source == "hl2":
-        result = (high + low) / 2.0
+        source_price = (high + low) / 2.0
     elif source == "hlc3":
-        result = (high + low + close) / 3.0
+        source_price = (high + low + close) / 3.0
     elif source == "hlcc4":
-        result = (high + low + 2.0 * close) / 4.0
+        source_price = (high + low + 2.0 * close) / 4.0
     elif source == "ohlc4":
         if open_ is None:
             raise ValueError("'open' is required when source='ohlc4'")
-        result = (open_ + high + low + close) / 4.0
+        source_price = (open_ + high + low + close) / 4.0
     else:  # pragma: no cover - defensive; supertrend() already validates source
         raise ValueError(f"'source' must be one of {_SUPERTREND_SOURCES}, got {source!r}")
+    result: np.ndarray = source_price
     return result
 
 
@@ -523,7 +524,13 @@ def _forward_index(index: pd.Index | None, size: int, count: int) -> pd.Index:
         freq: BaseOffset | str | None = index.freq
         if freq is None:
             try:
-                freq = pd.infer_freq(index)
+                with warnings.catch_warnings():
+                    # pandas 3.1 warns that this will return an offset instead
+                    # of a string; both are accepted by everything below.
+                    warnings.filterwarnings(
+                        "ignore", message=".*infer_freq", category=DeprecationWarning
+                    )
+                    freq = pd.infer_freq(index)
             except ValueError:
                 freq = None
         if freq is not None:

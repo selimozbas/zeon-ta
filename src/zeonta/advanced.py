@@ -1322,7 +1322,8 @@ def _dfa_box_fluctuations(profile: np.ndarray, box_size: int) -> np.ndarray:
     intercept = (sum_y - slope * sum_x) / box_size
     trend = intercept[:, None] + slope[:, None] * x[None, :]
     residual = used - trend
-    return np.mean(residual * residual, axis=1)  # one F^2 per box
+    fluctuation: np.ndarray = np.mean(residual * residual, axis=1)  # one F^2 per box
+    return fluctuation
 
 
 def _dfa_fluctuation(profile: np.ndarray, box_size: int) -> float:

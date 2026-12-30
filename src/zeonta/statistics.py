@@ -893,14 +893,16 @@ def _excess_returns(close: ArrayLike, benchmark: float) -> np.ndarray:
     values = _positive_or_nan(as_array(close, "close"))
     returns = np.full(values.shape[0], np.nan, dtype="float64")
     returns[1:] = values[1:] / values[:-1] - 1.0
-    return returns - benchmark
+    excess: np.ndarray = returns - benchmark
+    return excess
 
 
 def _annualized_ratio(mean: np.ndarray, risk: np.ndarray, annualization: float) -> np.ndarray:
     """``sqrt(annualization) * mean / risk``, ``NaN`` where *risk* is only rounding noise."""
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.sqrt(annualization) * mean / risk
-    return np.where(risk > _RETURN_NOISE, ratio, np.nan)
+    result: np.ndarray = np.where(risk > _RETURN_NOISE, ratio, np.nan)
+    return result
 
 
 @indicator(

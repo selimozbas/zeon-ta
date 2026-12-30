@@ -8,6 +8,47 @@ that covers and what counts as a patch, minor, or major change.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+The TA-Lib sourcing pass: TA-Lib's non-candlestick functions compared with
+this library's own list, and the 27 worth adding implemented. Each was
+compared with the reference CSV TA-Lib publishes for that function (252 IBM
+daily bars). All 27 match it to machine precision once both start their
+recursions on the same bar and use the same value of pi; TA-Lib's rounded
+`3.14159` leaves a difference below 1e-5 in the two Ehlers filters.
+
+### Added
+
+- **Oscillators**: `accelerator_oscillator` (AC), `wavetrend`, `macdv`,
+  `stc`, `derivative_oscillator`, `premier_stochastic`,
+  `forecast_oscillator`, `imi`, `ibs`, `cti`, `universal_oscillator`.
+- **Moving averages**: `sinwma`, `ultimate_smoother`, `ma_envelope`.
+- **Trend**: `alligator`, `gator`, `chande_kroll_stop`.
+- **Volatility**: `adr`, `historical_volatility`.
+- **Volume**: `pvo`, `market_facilitation_index`.
+- **Statistics**: `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `median`,
+  `percentile`, `percent_rank`.
+
+`stc` had been declined because published versions disagree. It is now
+implemented from the EasyLanguage source Doug Schaff released himself in
+2008, which settles the question.
+
+Deliberate differences from TA-Lib, each documented on the indicator's page:
+
+- `alligator` and `gator` return values where the chart draws them
+  (displaced to the right, which only looks back); zero shifts give the
+  undisplaced lines TA-Lib reports.
+- `historical_volatility` is in percent, like this library's other
+  volatility estimators, not a fraction.
+- An undefined ratio is `NaN`: `sharpe_ratio`/`sortino_ratio` without any
+  risk in the window (TA-Lib: ±inf), `market_facilitation_index` on zero
+  volume and `macdv` on zero ATR (TA-Lib: 0).
+
+Compared but not added, because this library already covers them under
+another name: `DISPARITY` (`bias`), `CMOU` (`cmo`), `ULCER_ROLL`
+(`ulcer_index`), `SWMA` (`trima(4)`), `MIDPRICE`/`MIDPOINT` (`donchian`'s
+middle line), `STOCHF` (`stoch(smooth_k=1)`) and `TSF` (`linreg`).
+
 ## [0.3.8] - 2026-10-19
 
 A second, broader review: every indicator's output cross-checked against

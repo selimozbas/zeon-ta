@@ -32,6 +32,7 @@ from ._core import (
     rolling_sum,
     rolling_wma,
     super_smoother_values,
+    validate_choice,
     validate_length,
     validate_multiplier,
     validate_wavelet,
@@ -55,13 +56,16 @@ __all__ = [
     "kalman_filter",
     "kama",
     "ma_cross",
+    "ma_envelope",
     "mcgd",
+    "sinwma",
     "sma",
     "smma",
     "super_smoother",
     "t3",
     "tema",
     "trima",
+    "ultimate_smoother",
     "vidya",
     "vwma",
     "wavelet_denoise",
@@ -1917,3 +1921,209 @@ def gmma(close: ArrayLike) -> pd.DataFrame:
         for name, length in zip(order, (*GMMA_FAST_LENGTHS, *GMMA_SLOW_LENGTHS), strict=True)
     }
     return wrap_frame(columns, common_index(close), order=order)
+
+
+@indicator(
+    category="moving_averages",
+    summary="A moving average weighted by a half sine wave, heaviest in the middle of the window.",
+    reference=(
+        "https://github.com/xgboosted/pandas-ta-classic/blob/main/"
+        "pandas_ta_classic/overlap/sinwma.py"
+    ),
+    outputs=("SINWMA",),
+)
+def sinwma(close: ArrayLike, length: int = 14) -> pd.Series:
+    """Sine Weighted Moving Average.
+
+    ``SINWMA = sum(w[k] * Close[k]) / sum(w[k])`` with
+    ``w[k] = sin(k * pi / (length + 1))`` for ``k = 1..length``. The smooth
+    counterpart of :func:`trima`'s triangular weights: symmetric, so the
+    middle of the window counts most and the newest bar counts little.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Averaging window, in bars.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``SINWMA_{length}``; the first ``length - 1`` bars are ``NaN``.
+
+    Notes
+    -----
+    Symmetric weights fix the lag at ``(length - 1) / 2`` bars, the same as
+    an :func:`sma` of equal length — the gain is a smoother line, not a
+    faster one.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> round(float(zeonta.sinwma([10.0, 12.0, 11.0], length=3).iloc[-1]), 6)
+    11.12132
+
+    References
+    ----------
+    https://github.com/xgboosted/pandas-ta-classic/blob/main/pandas_ta_classic/overlap/sinwma.py
+
+    https://ta-lib.org/functions/sinwma.html
+    """
+    length = validate_length(length)
+    values = as_array(close, "close")
+
+    weights = np.sin(np.arange(1, length + 1, dtype="float64") * np.pi / (length + 1))
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    if values.shape[0] >= length:
+        result[length - 1 :] = sliding_window_view(values, length) @ weights / weights.sum()
+    return wrap_series(result, common_index(close), f"SINWMA_{length}")
+
+
+@indicator(
+    category="moving_averages",
+    summary="Ehlers' near-zero-lag smoother: price minus its own high-pass filter.",
+    reference="https://www.mesasoftware.com/papers/UltimateSmoother.pdf",
+    outputs=("USF",),
+)
+def ultimate_smoother(close: ArrayLike, length: int = 20) -> pd.Series:
+    """Ultimate Smoother (John Ehlers, 2024).
+
+    Rather than low-passing price directly, subtract a two-pole high-pass
+    filter from it. What remains has almost no lag at wavelengths longer
+    than ``length``::
+
+        a1 = exp(-1.414 * pi / n);  c2 = 2 * a1 * cos(1.414 * pi / n)
+        c3 = -a1^2;  c1 = (1 + c2 - c3) / 4
+        US = (1 - c1) * Close + (2*c1 - c2) * Close[1] - (c1 + c3) * Close[2]
+             + c2 * US[1] + c3 * US[2]
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        The critical period separating what is kept from what is removed.
+        Must be >= 2.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``USF_{length}``. The first three bars equal price, as in
+        Ehlers' own code, so there is no ``NaN`` warm-up.
+
+    Notes
+    -----
+    The price of removing the lag is a slightly rougher line than
+    :func:`super_smoother` at the same period, and some overshoot after a
+    sharp move. A missing bar holds the last filtered value.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> out = zeonta.ultimate_smoother([10.0, 11.0, 12.0, 11.5, 12.5], length=4)
+    >>> [round(value, 6) for value in out.tolist()]
+    [10.0, 11.0, 12.0, 12.025407, 12.128325]
+
+    References
+    ----------
+    https://www.mesasoftware.com/papers/UltimateSmoother.pdf
+    """
+    length = validate_length(length, minimum=2)
+    values = as_array(close, "close")
+
+    a1 = math.exp(-1.414 * math.pi / length)
+    c2 = 2.0 * a1 * math.cos(1.414 * math.pi / length)
+    c3 = -a1 * a1
+    c1 = (1.0 + c2 - c3) / 4.0
+
+    outputs = [math.nan] * values.shape[0]
+    x1 = x2 = f1 = f2 = math.nan
+    seen = 0
+    for i, price in enumerate(values.tolist()):
+        if math.isfinite(price):
+            seen += 1
+            filtered = price
+            if seen > 3:
+                filtered = (
+                    (1.0 - c1) * price + (2.0 * c1 - c2) * x1 - (c1 + c3) * x2 + c2 * f1 + c3 * f2
+                )
+            x2, x1 = x1, price
+            f2, f1 = f1, filtered
+        outputs[i] = f1
+    return wrap_series(np.array(outputs, dtype="float64"), common_index(close), f"USF_{length}")
+
+
+@indicator(
+    category="moving_averages",
+    summary="Two bands a fixed percentage above and below a moving average.",
+    reference=(
+        "https://chartschool.stockcharts.com/table-of-contents/"
+        "technical-indicators-and-overlays/technical-overlays/moving-average-envelopes"
+    ),
+    outputs=("ENVL", "ENVM", "ENVU"),
+)
+def ma_envelope(
+    close: ArrayLike,
+    length: int = 20,
+    percent: Number = 10.0,
+    mode: str = "sma",
+) -> pd.DataFrame:
+    """Moving Average Envelope.
+
+    ``Middle = MA(Close, length)``; ``Upper = Middle * (1 + percent / 100)``;
+    ``Lower = Middle * (1 - percent / 100)``. Unlike :func:`~zeonta.bbands`
+    or :func:`~zeonta.keltner`, the width never reacts to volatility.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Moving-average window.
+    percent:
+        Distance of each band from the average, in percent. Must be > 0.
+    mode:
+        ``"sma"`` or ``"ema"``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``ENVL_{length}_{percent}``, ``ENVM_...`` and ``ENVU_...`` — lower,
+        middle and upper. ``mode="ema"`` appends ``_mode=ema`` to each name.
+
+    Notes
+    -----
+    No width is standard: TradingView and TA-Lib default to 10%, StockCharts
+    to 2.5%. The right one depends on how volatile the instrument is.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> out = zeonta.ma_envelope([98.0, 100.0, 102.0], length=3, percent=2.5)
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [97.5, 100.0, 102.5]
+
+    References
+    ----------
+    https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/technical-overlays/moving-average-envelopes
+
+    https://www.tradingview.com/support/solutions/43000502260-envelope-env/
+    """
+    length = validate_length(length)
+    percent = validate_multiplier(percent, "percent")
+    mode = validate_choice(mode, "mode", ("sma", "ema"))
+
+    values = as_array(close, "close")
+    middle = rolling_mean(values, length) if mode == "sma" else ema_values(values, length)
+    lower = middle * (1.0 - percent / 100.0)
+    upper = middle * (1.0 + percent / 100.0)
+
+    suffix = f"{length}_{percent}{param_suffix(('mode', mode, 'sma'))}"
+    order = [f"ENVL_{suffix}", f"ENVM_{suffix}", f"ENVU_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (lower, middle, upper), strict=True)),
+        common_index(close),
+        order=order,
+        roles={"lower": order[0], "middle": order[1], "upper": order[2]},
+    )

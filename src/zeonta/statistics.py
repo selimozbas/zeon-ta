@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
@@ -29,9 +31,15 @@ __all__ = [
     "kurtosis",
     "log_return",
     "mad",
+    "max_drawdown",
+    "median",
+    "percent_rank",
+    "percentile",
     "realized_kurtosis",
     "realized_skewness",
+    "sharpe_ratio",
     "skewness",
+    "sortino_ratio",
     "stddev",
     "variance",
     "zscore",
@@ -872,3 +880,405 @@ def cdar(close: ArrayLike, length: int = 100, alpha: Number = 0.95) -> pd.Series
         result[length - 1 :] = np.where(finite, top_k_mean, np.nan)
 
     return wrap_series(result, common_index(close), f"CDAR_{length}_{alpha}")
+
+
+#: Spread below which a window of simple returns is rounding noise: returns of
+#: exactly constant growth differ from one another by a few ulps of 1.0, and
+#: dividing by that would report a Sharpe ratio in the quadrillions.
+_RETURN_NOISE = 1e-14
+
+
+def _excess_returns(close: ArrayLike, benchmark: float) -> np.ndarray:
+    """Per-bar simple returns of *close* minus *benchmark*; ``NaN`` on bar 0."""
+    values = _positive_or_nan(as_array(close, "close"))
+    returns = np.full(values.shape[0], np.nan, dtype="float64")
+    returns[1:] = values[1:] / values[:-1] - 1.0
+    return returns - benchmark
+
+
+def _annualized_ratio(mean: np.ndarray, risk: np.ndarray, annualization: float) -> np.ndarray:
+    """``sqrt(annualization) * mean / risk``, ``NaN`` where *risk* is only rounding noise."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.sqrt(annualization) * mean / risk
+    return np.where(risk > _RETURN_NOISE, ratio, np.nan)
+
+
+@indicator(
+    category="statistics",
+    summary="Rolling reward-to-risk: mean excess return over its standard deviation, annualised.",
+    outputs=("SHARPE",),
+    reference="https://web.stanford.edu/~wfsharpe/art/sr/sr.htm",
+)
+def sharpe_ratio(
+    close: ArrayLike,
+    length: int = 20,
+    risk_free: Number = 0.0,
+    annualization: Number = 252.0,
+) -> pd.Series:
+    """Rolling Sharpe Ratio (William Sharpe, 1994 ex post form).
+
+    ``SHARPE = sqrt(annualization) * mean(d) / stdev(d)`` over the last
+    ``length`` values of ``d = Close / Close[1] - 1 - risk_free``, with the
+    sample standard deviation (``n - 1``).
+
+    Parameters
+    ----------
+    close:
+        Prices or an equity curve.
+    length:
+        Number of returns in the window. Must be >= 2.
+    risk_free:
+        Risk-free return **per bar**, as a fraction. For an annual rate
+        ``R`` pass ``(1 + R) ** (1 / annualization) - 1``.
+    annualization:
+        Bars per year. ``1`` gives the raw per-bar ratio.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``SHARPE_{length}``; the first ``length`` bars are ``NaN``.
+        Non-default ``risk_free`` and ``annualization`` are appended.
+
+    Notes
+    -----
+    ``NaN`` when every return in the window is the same: with no spread the
+    ratio is undefined. (TA-Lib reports ±inf there.) A 20-bar Sharpe ratio is
+    a very noisy estimate; longer windows are needed to compare strategies.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [100.0, 102.0, 101.0, 104.0]
+    >>> round(float(zeonta.sharpe_ratio(close, length=3).iloc[-1]), 6)
+    10.254762
+
+    References
+    ----------
+    Sharpe, W. F. (1994). "The Sharpe Ratio". The Journal of Portfolio
+    Management 21(1), 49-58. https://web.stanford.edu/~wfsharpe/art/sr/sr.htm
+    """
+    length = validate_length(length, minimum=2)
+    benchmark = validate_multiplier(risk_free, "risk_free", minimum=-math.inf)
+    factor = validate_multiplier(annualization, "annualization")
+
+    excess = _excess_returns(close, benchmark)
+    result = _annualized_ratio(
+        rolling_mean(excess, length), rolling_std(excess, length, ddof=1), factor
+    )
+    suffix = param_suffix(("risk_free", benchmark, 0.0), ("annualization", factor, 252.0))
+    return wrap_series(result, common_index(close), f"SHARPE_{length}{suffix}")
+
+
+@indicator(
+    category="statistics",
+    summary="Sharpe's ratio with only the downside counted as risk.",
+    outputs=("SORTINO",),
+    reference="https://ta-lib.org/functions/sortino.html",
+)
+def sortino_ratio(
+    close: ArrayLike,
+    length: int = 20,
+    mar: Number = 0.0,
+    annualization: Number = 252.0,
+) -> pd.Series:
+    """Rolling Sortino Ratio (Sortino & Price, 1994).
+
+    ``SORTINO = sqrt(annualization) * mean(d) / sqrt(mean(min(d, 0)^2))`` over
+    the last ``length`` values of ``d = Close / Close[1] - 1 - mar``.
+    :func:`sharpe_ratio` penalises a sharp gain as much as a sharp loss; this
+    counts only returns below the minimum acceptable return as risk.
+
+    Parameters
+    ----------
+    close:
+        Prices or an equity curve.
+    length:
+        Number of returns in the window. Must be >= 2.
+    mar:
+        Minimum acceptable return **per bar**, as a fraction.
+    annualization:
+        Bars per year. ``1`` gives the raw per-bar ratio.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``SORTINO_{length}``; the first ``length`` bars are ``NaN``.
+        Non-default ``mar`` and ``annualization`` are appended.
+
+    Notes
+    -----
+    The downside deviation divides by the full window ``n``, as Sortino and
+    Price define it. Dividing by the number of losing bars instead — a common
+    shortcut — gives a smaller, incomparable ratio.
+
+    ``NaN`` when no return in the window falls below ``mar``, which is common
+    on short windows in a rising market: there is no downside to divide by.
+    (TA-Lib reports ``+inf`` there.)
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [100.0, 102.0, 101.0, 104.0]
+    >>> round(float(zeonta.sortino_ratio(close, length=3).iloc[-1]), 6)
+    37.299444
+
+    References
+    ----------
+    Sortino, F. A., Price, L. N. (1994). "Performance Measurement in a
+    Downside Risk Framework". The Journal of Investing 3(3), 59-64.
+
+    https://ta-lib.org/functions/sortino.html
+    """
+    length = validate_length(length, minimum=2)
+    benchmark = validate_multiplier(mar, "mar", minimum=-math.inf)
+    factor = validate_multiplier(annualization, "annualization")
+
+    excess = _excess_returns(close, benchmark)
+    downside = np.sqrt(rolling_mean(np.minimum(excess, 0.0) ** 2, length))
+    result = _annualized_ratio(rolling_mean(excess, length), downside, factor)
+    suffix = param_suffix(("mar", benchmark, 0.0), ("annualization", factor, 252.0))
+    return wrap_series(result, common_index(close), f"SORTINO_{length}{suffix}")
+
+
+@indicator(
+    category="statistics",
+    summary="The deepest peak-to-trough fall inside each rolling window, in percent.",
+    outputs=("MAXDD",),
+    reference="https://arxiv.org/abs/1404.7493",
+)
+def max_drawdown(close: ArrayLike, length: int = 14) -> pd.Series:
+    """Rolling Maximum Drawdown.
+
+    ``MAXDD = 100 * max((peak[k] - Close[k]) / peak[k])`` over the window's
+    bars ``k``, where ``peak[k]`` is the highest close from the window's first
+    bar up to ``k``.
+
+    Parameters
+    ----------
+    close:
+        Prices or an equity curve.
+    length:
+        Rolling window, in bars. Must be >= 2. Set it to the length of the
+        series to get, on the last bar, the whole-history maximum drawdown.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``MAXDD_{length}``, a **positive** percentage from 0 to 100,
+        like :func:`cdar` and :func:`~zeonta.ulcer_index`. A non-positive
+        price is treated as missing.
+
+    Notes
+    -----
+    The peak restarts with every window, so a fall from a high that has
+    already left the window does not count. :func:`drawdown` answers the
+    other question — how far below the all-time high price is now — and is
+    signed negative.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> zeonta.max_drawdown([100.0, 120.0, 90.0, 95.0], length=3).tolist()
+    [nan, nan, 25.0, 25.0]
+
+    References
+    ----------
+    Goldberg, L. R., Mahmoud, O. (2016). "Drawdown: From Practice to Theory
+    and Back Again". https://arxiv.org/abs/1404.7493
+    """
+    length = validate_length(length, minimum=2)
+    values = _positive_or_nan(as_array(close, "close"))
+
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    if values.shape[0] >= length:
+        windows = sliding_window_view(values, length)
+        peaks = np.maximum.accumulate(windows, axis=1)
+        result[length - 1 :] = 100.0 * ((peaks - windows) / peaks).max(axis=1)
+    return wrap_series(result, common_index(close), f"MAXDD_{length}")
+
+
+def _rolling_order_statistics(values: np.ndarray, length: int, *ranks: int) -> np.ndarray:
+    """Mean of the given 0-based *ranks* of each sorted window, ``NaN`` on a gap."""
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    if values.shape[0] >= length:
+        windows = sliding_window_view(values, length)
+        chosen = np.partition(windows, sorted(set(ranks)), axis=1)[:, list(ranks)].mean(axis=1)
+        result[length - 1 :] = np.where(np.isfinite(windows).all(axis=1), chosen, np.nan)
+    return result
+
+
+@indicator(
+    category="statistics",
+    summary="The middle value of the last n bars — an average that ignores outliers.",
+    outputs=("MEDIAN",),
+    reference="https://numpy.org/doc/stable/reference/generated/numpy.median.html",
+)
+def median(close: ArrayLike, length: int = 30) -> pd.Series:
+    """Rolling median.
+
+    The middle of the window's sorted values, or the mean of the two middle
+    ones when ``length`` is even. One bad tick, however large, moves it by at
+    most one rank, where it would drag an :func:`~zeonta.sma` along.
+
+    Parameters
+    ----------
+    close:
+        Any series.
+    length:
+        Rolling window, in bars.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``MEDIAN_{length}``; the first ``length - 1`` bars are ``NaN``.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> zeonta.median([3.0, 1.0, 100.0, 2.0], length=3).tolist()
+    [nan, nan, 3.0, 2.0]
+
+    References
+    ----------
+    https://numpy.org/doc/stable/reference/generated/numpy.median.html
+    """
+    length = validate_length(length)
+    values = as_array(close, "close")
+    result = _rolling_order_statistics(values, length, (length - 1) // 2, length // 2)
+    return wrap_series(result, common_index(close), f"MEDIAN_{length}")
+
+
+@indicator(
+    category="statistics",
+    summary="The value below which a chosen share of the last n bars falls (nearest rank).",
+    outputs=("PERCENTILE",),
+    reference="https://en.wikipedia.org/wiki/Percentile",
+)
+def percentile(close: ArrayLike, length: int = 100, q: Number = 50.0) -> pd.Series:
+    """Rolling percentile, nearest-rank method.
+
+    Sorts the window and returns the value at rank ``ceil(q / 100 * length)``
+    (at least 1). Useful as an adaptive threshold: "the level this indicator
+    exceeded only 10% of the time lately" is ``percentile(series, 100, 90)``.
+
+    Parameters
+    ----------
+    close:
+        Any series.
+    length:
+        Rolling window, in bars.
+    q:
+        The percentile, ``0 <= q <= 100``. ``0`` is the window's minimum and
+        ``100`` its maximum.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``PERCENTILE_{length}_{q}``; the first ``length - 1`` bars are
+        ``NaN``.
+
+    Notes
+    -----
+    Nearest rank always returns a value that really occurred. NumPy, pandas
+    and Excel interpolate between two neighbours by default, so their figures
+    differ slightly — and at ``q=50`` with an even ``length`` this returns the
+    lower of the two middle values, where :func:`median` averages them.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> float(zeonta.percentile([15.0, 20.0, 35.0, 40.0, 50.0], length=5, q=30).iloc[-1])
+    20.0
+
+    References
+    ----------
+    https://en.wikipedia.org/wiki/Percentile
+    """
+    length = validate_length(length)
+    level = validate_multiplier(q, "q", minimum=-math.inf)
+    if not 0.0 <= level <= 100.0:
+        raise ValueError(f"'q' must satisfy 0 <= q <= 100, got {level}")
+    values = as_array(close, "close")
+    rank = max(1, math.ceil(level * length / 100.0))
+    result = _rolling_order_statistics(values, length, rank - 1)
+    return wrap_series(result, common_index(close), f"PERCENTILE_{length}_{level}")
+
+
+def _rolling_percent_rank(values: np.ndarray, length: int) -> np.ndarray:
+    """``100 * (count of the previous length values < the current one) / length``.
+
+    The current value is compared against the *length* values before it, not
+    including itself, and only a strictly smaller value counts — TA-Lib's
+    ``CRSI`` and Connors' own definition. ``NaN`` wherever the current value
+    or any of the previous *length* values is missing, so the first result
+    lands on bar ``length`` at the earliest. Shared with
+    :func:`zeonta.connors_rsi`.
+    """
+    size = values.shape[0]
+    result = np.full(size, np.nan, dtype="float64")
+    if size <= length:
+        return result
+    current = values[length:]
+    valid = np.isfinite(current)
+    count = np.zeros(current.shape[0], dtype="float64")
+    # One vectorised pass per lag keeps memory at O(n) rather than the
+    # O(n * length) a materialised sliding window would need.
+    for lag in range(1, length + 1):
+        previous = values[length - lag : size - lag]
+        valid &= np.isfinite(previous)
+        count += previous < current
+    result[length:] = np.where(valid, 100.0 * count / length, np.nan)
+    return result
+
+
+@indicator(
+    category="statistics",
+    summary="The share of the previous n bars that sat below the current one, 0-100.",
+    outputs=("PERCENTRANK",),
+    reference="https://ta-lib.org/functions/percentrank.html",
+)
+def percent_rank(close: ArrayLike, length: int = 100) -> pd.Series:
+    """Rolling percent rank.
+
+    ``PERCENTRANK = 100 * (number of the previous length values strictly
+    below the current one) / length``. Turns any series — price, ATR, volume,
+    another indicator — into "how unusual is this reading lately" on one
+    common scale. The inverse question to :func:`percentile`.
+
+    Parameters
+    ----------
+    close:
+        Any series.
+    length:
+        How many previous bars to rank against.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``PERCENTRANK_{length}``, 0 (a new low or a tie with it) to 100
+        (above everything in the window). The first ``length`` bars are
+        ``NaN``.
+
+    Notes
+    -----
+    The current bar is not part of its own comparison set and ties do not
+    count, the definition :func:`~zeonta.connors_rsi` uses. Versions that
+    include the current bar, or count ties, read slightly higher.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> float(zeonta.percent_rank([1.0, 2.0, 3.0, 4.0, 2.5], length=4).iloc[-1])
+    50.0
+
+    References
+    ----------
+    https://ta-lib.org/functions/percentrank.html
+
+    https://www.qmatix.com/ConnorsRSI-Pullbacks-Guidebook.pdf
+    """
+    length = validate_length(length)
+    values = as_array(close, "close")
+    return wrap_series(
+        _rolling_percent_rank(values, length), common_index(close), f"PERCENTRANK_{length}"
+    )

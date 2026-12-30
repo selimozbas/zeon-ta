@@ -25,23 +25,23 @@ python benchmarks/run.py                  # all three sizes
 python benchmarks/run.py --sizes 100000   # a single size, for a quicker pass
 ```
 
-Measured on: Apple M5, Python 3.12.15, NumPy 2.5.3, pandas 3.0.6, macOS.
+Measured on: Apple M5, Python 3.12, NumPy 2.5.3, pandas 3.0.6, macOS.
 Your numbers will differ by hardware, but the relative shape — which
 indicators are cheap, which are expensive, and why — will not.
 
 ## Headline numbers
 
-All 145 registered indicators, in two tiers.
+All 172 registered indicators, in two tiers.
 
-**131 standard indicators** — the moving averages, oscillators, trend,
+**158 standard indicators** — the moving averages, oscillators, trend,
 volume, volatility and statistics tools that make a single pass over the
 data:
 
 - At **10,000 bars** every one finishes in **under 13 ms**.
 - At **1,000,000 bars** (roughly 2,700 years of daily data, or ~2 years of
-  minute bars): **124 of 131 finish in under half a second, 129 in under a
-  second**. The slowest are `klinger_volume_oscillator` (1.23 s) and `cdar`
-  (1.06 s); the stateful recursions (`adx`, `parabolic_sar`, `supertrend`,
+  minute bars): **150 of 158 finish in under half a second, 155 in under a
+  second**. The slowest are `klinger_volume_oscillator` (1.23 s),
+  `percentile` (1.18 s) and `cdar` (1.06 s); the stateful recursions (`adx`, `parabolic_sar`, `supertrend`,
   `kama`) stay well under a second.
 - All of them scale linearly — 10× the bars costs ~10× the time, no
   quadratic blowups (spot-checked again at 2,000,000 bars).

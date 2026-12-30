@@ -25,6 +25,7 @@ from ._core import (
     as_array,
     common_index,
     indicator,
+    param_suffix,
     require_aligned_index,
     require_same_length,
     rolling_linreg,
@@ -43,10 +44,13 @@ from .volatility import _true_range_values
 __all__ = [
     "adx",
     "adxr",
+    "alligator",
     "aroon",
+    "chande_kroll_stop",
     "chandelier_exit",
     "choppiness_index",
     "donchian",
+    "gator",
     "ichimoku",
     "linreg",
     "parabolic_sar",
@@ -1408,3 +1412,263 @@ def qstick(open: ArrayLike, close: ArrayLike, length: int = 10) -> pd.Series:
     body = close_values - open_values
     result = rolling_mean(body, length)
     return wrap_series(result, common_index(open, close), f"QS_{length}")
+
+
+def _displace(values: np.ndarray, bars: int) -> np.ndarray:
+    """*values* drawn *bars* to the right: position ``t`` holds ``values[t - bars]``."""
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    result[bars:] = values[: max(values.shape[0] - bars, 0)]
+    return result
+
+
+@indicator(
+    category="trend",
+    summary="Three displaced smoothed averages; spread apart in a trend, tangled in a range.",
+    reference=("https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/alligator"),
+    outputs=("ALLIGATORj", "ALLIGATORt", "ALLIGATORl"),
+)
+def alligator(
+    high: ArrayLike,
+    low: ArrayLike,
+    jaw: int = 13,
+    teeth: int = 8,
+    lips: int = 5,
+    jaw_shift: int = 8,
+    teeth_shift: int = 5,
+    lips_shift: int = 3,
+) -> pd.DataFrame:
+    """Williams Alligator (Bill Williams, 1995).
+
+    Three :func:`~zeonta.smma` lines of the median price ``(High + Low) / 2``,
+    each drawn a few bars into the future: the Jaw (13, shifted 8), the Teeth
+    (8, shifted 5) and the Lips (5, shifted 3). Lines tangled together are the
+    Alligator asleep — no trend; lines fanned out in order are it feeding.
+
+    Parameters
+    ----------
+    high, low:
+        Price series of equal length.
+    jaw, teeth, lips:
+        Smoothing length of each line.
+    jaw_shift, teeth_shift, lips_shift:
+        Bars each line is displaced to the right. ``0`` leaves it in place.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``ALLIGATORj_{jaw}_{teeth}_{lips}`` (jaw), ``ALLIGATORt_...`` (teeth)
+        and ``ALLIGATORl_...`` (lips). A non-default shift is appended to
+        every name.
+
+    Notes
+    -----
+    Values are returned **where the chart draws them**: the jaw on bar ``t``
+    is the smoothed average of bar ``t - 8``. That only looks further back,
+    never ahead, so each row is safe to compare with that bar's price. The
+    part of each line drawn past the last bar is not returned; pass zero
+    shifts to get the undisplaced averages, as TA-Lib reports them.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> high = [11.0, 12.0, 14.0, 13.0, 15.0, 18.0]
+    >>> low = [9.0, 10.0, 12.0, 11.0, 13.0, 16.0]
+    >>> out = zeonta.alligator(
+    ...     high, low, jaw=3, teeth=2, lips=1, jaw_shift=2, teeth_shift=1, lips_shift=0
+    ... )
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [11.5556, 12.9375, 17.0]
+
+    References
+    ----------
+    https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/alligator
+    """
+    jaw = validate_length(jaw, "jaw")
+    teeth = validate_length(teeth, "teeth")
+    lips = validate_length(lips, "lips")
+    jaw_shift = validate_length(jaw_shift, "jaw_shift", minimum=0)
+    teeth_shift = validate_length(teeth_shift, "teeth_shift", minimum=0)
+    lips_shift = validate_length(lips_shift, "lips_shift", minimum=0)
+
+    require_aligned_index(high=high, low=low)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    require_same_length(high=high_values, low=low_values)
+
+    median_price = (high_values + low_values) / 2.0
+    lines = (
+        _displace(wilder_values(median_price, jaw), jaw_shift),
+        _displace(wilder_values(median_price, teeth), teeth_shift),
+        _displace(wilder_values(median_price, lips), lips_shift),
+    )
+
+    suffix = f"{jaw}_{teeth}_{lips}" + param_suffix(
+        ("jaw_shift", jaw_shift, 8),
+        ("teeth_shift", teeth_shift, 5),
+        ("lips_shift", lips_shift, 3),
+    )
+    order = [f"ALLIGATORj_{suffix}", f"ALLIGATORt_{suffix}", f"ALLIGATORl_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, lines, strict=True)),
+        common_index(high, low),
+        order=order,
+        roles={"jaw": order[0], "teeth": order[1], "lips": order[2]},
+    )
+
+
+@indicator(
+    category="trend",
+    summary="How far apart the Alligator's lines are, as a two-sided histogram.",
+    reference="https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/go",
+    outputs=("GATORu", "GATORl"),
+)
+def gator(
+    high: ArrayLike,
+    low: ArrayLike,
+    jaw: int = 13,
+    teeth: int = 8,
+    lips: int = 5,
+    jaw_shift: int = 8,
+    teeth_shift: int = 5,
+    lips_shift: int = 3,
+) -> pd.DataFrame:
+    """Gator Oscillator (Bill Williams).
+
+    ``Upper = |Jaw - Teeth|`` and ``Lower = -|Teeth - Lips|``, taken between
+    the :func:`alligator` lines as they are drawn. Both bars growing means
+    the lines are separating; both shrinking means they are closing up.
+
+    Parameters
+    ----------
+    high, low:
+        Price series of equal length.
+    jaw, teeth, lips, jaw_shift, teeth_shift, lips_shift:
+        Passed to :func:`alligator`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``GATORu_{jaw}_{teeth}_{lips}`` (>= 0) and ``GATORl_...`` (<= 0), in
+        price units. A non-default shift is appended to both names.
+
+    Notes
+    -----
+    Because it compares displaced lines, each bar reflects the averages of
+    several bars earlier: the default upper bar compares the jaw of 8 bars
+    ago with the teeth of 5 bars ago. TA-Lib reports the same numbers before
+    displacement, so its output leads this one by ``teeth_shift`` bars (upper)
+    and ``lips_shift`` bars (lower).
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> high = [11.0, 12.0, 14.0, 13.0, 15.0, 18.0]
+    >>> low = [9.0, 10.0, 12.0, 11.0, 13.0, 16.0]
+    >>> out = zeonta.gator(
+    ...     high, low, jaw=3, teeth=2, lips=1, jaw_shift=2, teeth_shift=1, lips_shift=0
+    ... )
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [1.3819, -4.0625]
+
+    References
+    ----------
+    https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/go
+    """
+    lines = alligator(high, low, jaw, teeth, lips, jaw_shift, teeth_shift, lips_shift)
+    jaw_line, teeth_line, lips_line = lines.to_numpy().T
+    upper = np.abs(jaw_line - teeth_line)
+    lower = -np.abs(teeth_line - lips_line)
+
+    suffix = str(lines.columns[0]).removeprefix("ALLIGATORj_")
+    order = [f"GATORu_{suffix}", f"GATORl_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (upper, lower), strict=True)),
+        common_index(high, low),
+        order=order,
+        roles={"upper": order[0], "lower": order[1]},
+    )
+
+
+@indicator(
+    category="trend",
+    summary="ATR stops off the recent high and low, held at their extreme over a second window.",
+    reference="https://www.tradingview.com/support/solutions/43000589105-chande-kroll-stop/",
+    outputs=("CKSPH", "CKSPL"),
+)
+def chande_kroll_stop(
+    high: ArrayLike,
+    low: ArrayLike,
+    close: ArrayLike,
+    length: int = 10,
+    multiplier: Number = 1.0,
+    stop_length: int = 9,
+) -> pd.DataFrame:
+    """Chande Kroll Stop (Tushar Chande & Stanley Kroll, 1994).
+
+    ::
+
+        FirstHighStop = HH(High, length) - multiplier * ATR(length)
+        FirstLowStop  = LL(Low, length)  + multiplier * ATR(length)
+        HighStop = HH(FirstHighStop, stop_length)
+        LowStop  = LL(FirstLowStop, stop_length)
+
+    The first stage is :func:`chandelier_exit`; the second keeps each stop at
+    its most protective recent level instead of letting it retreat at once.
+
+    Parameters
+    ----------
+    high, low, close:
+        Price series of equal length.
+    length:
+        Window of the extremes and of the ATR.
+    multiplier:
+        ATR multiplier.
+    stop_length:
+        Window over which each first-stage stop takes its extreme.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``CKSPH_{length}_{multiplier}_{stop_length}`` — the stop built down
+        from the highs; ``CKSPL_...`` — the stop built up from the lows.
+
+    Notes
+    -----
+    The columns are named for how each line is built, because platforms
+    disagree on which position it protects: TradingView labels the high-based
+    line the *short* stop and the low-based line the *long* stop, while the
+    same high-based construction in :func:`chandelier_exit` is a long exit.
+
+    The defaults (10, 1, 9) are the ones charting platforms ship; the book's
+    own settings are usually reported as a multiplier of 3 and a second
+    window of 20.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> high = [12.0, 13.0, 11.0, 14.0]
+    >>> low = [10.0, 11.0, 9.0, 12.0]
+    >>> close = [11.0, 12.0, 10.0, 13.0]
+    >>> out = zeonta.chande_kroll_stop(high, low, close, length=2, multiplier=1.0, stop_length=2)
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [10.75, 11.5]
+
+    References
+    ----------
+    https://www.tradingview.com/support/solutions/43000589105-chande-kroll-stop/
+
+    https://indie-script.github.io/indicators/trend/built-in/Chande%20Kroll%20Stop/
+    """
+    stop_length = validate_length(stop_length, "stop_length")
+    first = chandelier_exit(high, low, close, length=length, multiplier=multiplier)
+    high_stop = rolling_max(first.iloc[:, 0].to_numpy(), stop_length)
+    low_stop = rolling_min(first.iloc[:, 1].to_numpy(), stop_length)
+
+    suffix = f"{length}_{float(multiplier)}_{stop_length}"
+    order = [f"CKSPH_{suffix}", f"CKSPL_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (high_stop, low_stop), strict=True)),
+        common_index(high, low, close),
+        order=order,
+        roles={"high_stop": order[0], "low_stop": order[1]},
+    )

@@ -26,6 +26,7 @@ from ._core import (
     param_suffix,
     require_aligned_index,
     require_same_length,
+    rolling_linreg,
     rolling_max,
     rolling_mean,
     rolling_mean_abs_dev,
@@ -33,14 +34,18 @@ from ._core import (
     rolling_sum,
     rolling_wma,
     super_smoother_values,
+    validate_fast_slow,
     validate_length,
     validate_multiplier,
     wilder_values,
     wrap_frame,
     wrap_series,
 )
+from .statistics import _rolling_percent_rank
+from .volatility import _true_range_values
 
 __all__ = [
+    "accelerator_oscillator",
     "awesome_oscillator",
     "bias",
     "cci",
@@ -48,18 +53,25 @@ __all__ = [
     "cmo",
     "connors_rsi",
     "coppock_curve",
+    "cti",
     "cyber_cycle",
+    "derivative_oscillator",
     "dpo",
     "elder_ray",
     "even_better_sinewave",
     "fisher_transform",
+    "forecast_oscillator",
+    "ibs",
     "ift_rsi",
+    "imi",
     "kdj",
     "kst",
     "laguerre_rsi",
     "macd",
+    "macdv",
     "momentum",
     "ppo",
+    "premier_stochastic",
     "psl",
     "qqe",
     "reflex_trendflex",
@@ -68,12 +80,15 @@ __all__ = [
     "rsi",
     "rvgi",
     "smi",
+    "stc",
     "stoch",
     "stoch_rsi",
     "trix",
     "tsi",
     "ultimate_oscillator",
+    "universal_oscillator",
     "voss_predictive_filter",
+    "wavetrend",
     "williams_r",
 ]
 
@@ -2193,32 +2208,6 @@ def _streak_values(change: np.ndarray) -> np.ndarray:
     return np.array(streak, dtype="float64")
 
 
-def _rolling_percent_rank(values: np.ndarray, length: int) -> np.ndarray:
-    """``100 * (count of the previous length values < the current one) / length``.
-
-    The current value is compared against the *length* values before it, not
-    including itself, and only a strictly smaller value counts — TA-Lib's
-    ``CRSI`` and Connors' own definition. ``NaN`` wherever the current value
-    or any of the previous *length* values is missing, so the first result
-    lands on bar ``length`` at the earliest.
-    """
-    size = values.shape[0]
-    result = np.full(size, np.nan, dtype="float64")
-    if size <= length:
-        return result
-    current = values[length:]
-    valid = np.isfinite(current)
-    count = np.zeros(current.shape[0], dtype="float64")
-    # One vectorised pass per lag keeps memory at O(n) rather than the
-    # O(n * length) a materialised sliding window would need.
-    for lag in range(1, length + 1):
-        previous = values[length - lag : size - lag]
-        valid &= np.isfinite(previous)
-        count += previous < current
-    result[length:] = np.where(valid, 100.0 * count / length, np.nan)
-    return result
-
-
 @indicator(
     category="oscillators",
     summary="Composite RSI averaging price RSI, streak RSI and a 1-bar-return percent rank.",
@@ -2865,3 +2854,777 @@ def reflex_trendflex(close: ArrayLike, length: int = 20) -> pd.DataFrame:
         order=order,
         roles={"reflex": order[0], "trendflex": order[1]},
     )
+
+
+@indicator(
+    category="oscillators",
+    summary="The Awesome Oscillator minus its own average — momentum's rate of change.",
+    outputs=("AC",),
+    reference="https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/ao",
+)
+def accelerator_oscillator(
+    high: ArrayLike,
+    low: ArrayLike,
+    fast: int = 5,
+    slow: int = 34,
+    signal: int = 5,
+) -> pd.Series:
+    """Accelerator/Decelerator Oscillator (Bill Williams).
+
+    ``AO = SMA(median price, fast) - SMA(median price, slow)``;
+    ``AC = AO - SMA(AO, signal)``. Where :func:`awesome_oscillator` measures
+    momentum, this measures whether that momentum is still building: it
+    changes direction before the AO does, just as the AO turns before price.
+
+    Parameters
+    ----------
+    high, low:
+        Price series of equal length.
+    fast, slow:
+        The Awesome Oscillator's two averaging windows. ``fast < slow``.
+    signal:
+        Window of the average subtracted from the AO.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``AC_{fast}_{slow}_{signal}``, in price units; the first
+        ``slow + signal - 2`` bars are ``NaN``.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> high = [11.0, 12.0, 14.0, 13.0, 15.0, 18.0]
+    >>> low = [9.0, 10.0, 12.0, 11.0, 13.0, 16.0]
+    >>> out = zeonta.accelerator_oscillator(high, low, fast=1, slow=2, signal=2)
+    >>> out.iloc[2:].tolist()
+    [0.25, -0.75, 0.75, 0.25]
+
+    References
+    ----------
+    https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/ao
+    """
+    signal = validate_length(signal, "signal")
+    ao = awesome_oscillator(high, low, fast=fast, slow=slow)
+    values = ao.to_numpy()
+    result = values - rolling_mean(values, signal)
+    return wrap_series(result, common_index(high, low), f"AC_{fast}_{slow}_{signal}")
+
+
+@indicator(
+    category="oscillators",
+    summary="Smoothed distance of typical price from its EMA, scaled by its own mean deviation.",
+    outputs=("WT1", "WT2"),
+    reference="https://www.tradingview.com/script/cYG1lqRI-WaveTrend-LazyBear-vX-by-DGT",
+)
+def wavetrend(
+    high: ArrayLike,
+    low: ArrayLike,
+    close: ArrayLike,
+    channel_length: int = 10,
+    average_length: int = 21,
+    signal: int = 4,
+) -> pd.DataFrame:
+    """WaveTrend Oscillator (popularised by LazyBear's 2014 TradingView port).
+
+    A :func:`cci`-shaped channel index built from exponential averages, then
+    smoothed::
+
+        AP  = (High + Low + Close) / 3
+        ESA = EMA(AP, channel_length)
+        D   = EMA(|AP - ESA|, channel_length)
+        CI  = (AP - ESA) / (0.015 * D)
+        WT1 = EMA(CI, average_length);  WT2 = SMA(WT1, signal)
+
+    Parameters
+    ----------
+    high, low, close:
+        Price series of equal length.
+    channel_length:
+        EMA length for both the price average and its mean deviation.
+    average_length:
+        EMA length smoothing the channel index into ``WT1``.
+    signal:
+        SMA length turning ``WT1`` into the signal line ``WT2``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``WT1_{channel_length}_{average_length}_{signal}`` — the oscillator;
+        ``WT2_...`` — its signal line. Unbounded; ±60 is the customary
+        overbought/oversold level.
+
+    Notes
+    -----
+    When price stops moving the distance from its EMA shrinks until only
+    floating-point rounding is left, and dividing that residue by its own
+    average would report an extreme reading out of nothing. A distance too
+    small for the EMA to resolve is therefore taken as zero, and a zero
+    deviation gives a channel index of ``0`` — a flat market reads neutral.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 13.0, 12.0, 14.0, 17.0, 16.0, 15.0]
+    >>> high = [value + 1 for value in close]
+    >>> low = [value - 1 for value in close]
+    >>> out = zeonta.wavetrend(high, low, close, channel_length=2, average_length=2, signal=2)
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [-30.0431, 2.1206]
+
+    References
+    ----------
+    https://www.tradingview.com/script/cYG1lqRI-WaveTrend-LazyBear-vX-by-DGT
+
+    https://ta-lib.org/functions/wavetrend.html
+    """
+    channel_length = validate_length(channel_length, "channel_length")
+    average_length = validate_length(average_length, "average_length")
+    signal = validate_length(signal, "signal")
+
+    require_aligned_index(high=high, low=low, close=close)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    close_values = as_array(close, "close")
+    require_same_length(high=high_values, low=low_values, close=close_values)
+
+    typical = (high_values + low_values + close_values) / 3.0
+    distance = typical - ema_values(typical, channel_length)
+    # An EMA freezes once its step drops under half an ulp of price, which
+    # leaves a gap of at most (length + 1) / 4 ulps that is pure rounding.
+    residue = np.abs(distance) <= (channel_length + 1) * np.spacing(np.abs(typical))
+    distance = np.where(residue, 0.0, distance)
+    deviation = ema_values(np.abs(distance), channel_length)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        channel_index = distance / (0.015 * deviation)
+    channel_index = np.where((deviation == 0.0) & np.isfinite(distance), 0.0, channel_index)
+
+    line = ema_values(channel_index, average_length)
+    signal_line = rolling_mean(line, signal)
+
+    suffix = f"{channel_length}_{average_length}_{signal}"
+    order = [f"WT1_{suffix}", f"WT2_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (line, signal_line), strict=True)),
+        common_index(high, low, close),
+        order=order,
+        roles={"line": order[0], "signal": order[1]},
+    )
+
+
+@indicator(
+    category="oscillators",
+    summary="MACD divided by ATR, so one reading means the same on every market.",
+    outputs=("MACDV", "MACDVs", "MACDVh"),
+    reference=(
+        "https://chartschool.stockcharts.com/table-of-contents/"
+        "technical-indicators-and-overlays/technical-indicators/macd-v"
+    ),
+)
+def macdv(
+    high: ArrayLike,
+    low: ArrayLike,
+    close: ArrayLike,
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> pd.DataFrame:
+    """MACD-V, Volatility Normalised Momentum (Alex Spiroglou, 2022).
+
+    ``MACDV = (EMA(Close, fast) - EMA(Close, slow)) / ATR(slow) * 100``;
+    ``Signal = EMA(MACDV, signal)``; ``Histogram = MACDV - Signal``.
+    :func:`ppo` makes :func:`macd` comparable across price levels; dividing
+    by ATR instead makes it comparable across *volatility* levels too.
+
+    Parameters
+    ----------
+    high, low, close:
+        Price series of equal length.
+    fast, slow:
+        EMA windows. ``slow`` is also the ATR window. ``fast < slow``.
+    signal:
+        EMA window of the signal line.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``MACDV_{fast}_{slow}_{signal}``, ``MACDVs_...`` (signal) and
+        ``MACDVh_...`` (histogram). 100 means the EMAs are one ATR apart.
+
+    Notes
+    -----
+    ``NaN`` where ATR is exactly 0 (no movement at all, so there is no
+    volatility to normalise by), the same convention as :func:`ppo`.
+    The ATR is this library's own :func:`~zeonta.atr`, seeded from bar 0.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 12.0, 11.0, 13.0, 15.0]
+    >>> high = [value + 1 for value in close]
+    >>> low = [value - 1 for value in close]
+    >>> out = zeonta.macdv(high, low, close, fast=2, slow=3, signal=2)
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [24.6377, 21.9807, 2.657]
+
+    References
+    ----------
+    https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/technical-indicators/macd-v
+
+    https://www.naaim.org/wp-content/uploads/2022/05/MACD-V-Alex-Spiroglou-WEB.pdf
+    """
+    fast, slow = validate_fast_slow(fast, slow)
+    signal = validate_length(signal, "signal")
+
+    require_aligned_index(high=high, low=low, close=close)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    close_values = as_array(close, "close")
+    require_same_length(high=high_values, low=low_values, close=close_values)
+
+    average_range = wilder_values(_true_range_values(high_values, low_values, close_values), slow)
+    spread = ema_values(close_values, fast) - ema_values(close_values, slow)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        line = np.where(average_range == 0.0, np.nan, 100.0 * spread / average_range)
+    signal_line = ema_values(line, signal)
+
+    suffix = f"{fast}_{slow}_{signal}"
+    order = [f"MACDV_{suffix}", f"MACDVs_{suffix}", f"MACDVh_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (line, signal_line, line - signal_line), strict=True)),
+        common_index(high, low, close),
+        order=order,
+        roles={"line": order[0], "signal": order[1], "histogram": order[2]},
+    )
+
+
+def _half_smoothed_stochastic(values: np.ndarray, length: int) -> np.ndarray:
+    """One stage of the Schaff Trend Cycle: a raw stochastic, then ``s += (k - s) / 2``.
+
+    A window with no range repeats the previous raw stochastic (``0`` before
+    there is one), and the smoother starts on its first input — both exactly
+    as in Schaff's own listing.
+    """
+    lowest = rolling_min(values, length)
+    span = rolling_max(values, length) - lowest
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    raw = 0.0
+    smoothed = math.nan
+    rows = zip(values.tolist(), lowest.tolist(), span.tolist(), strict=True)
+    for i, (value, low, width) in enumerate(rows):
+        if math.isfinite(width):
+            if width > 0.0:
+                raw = 100.0 * (value - low) / width
+            smoothed = raw if math.isnan(smoothed) else smoothed + 0.5 * (raw - smoothed)
+        result[i] = smoothed
+    return result
+
+
+@indicator(
+    category="oscillators",
+    summary="A double-smoothed stochastic of the MACD line: trend read on a 0-100 cycle scale.",
+    outputs=("STC",),
+    reference=(
+        "https://web.archive.org/web/20090418215759/http://mediaserver.fxstreet.com/Reports/"
+        "99afdb5f-d41d-4a2c-802c-f5d787df886c/ebfbf387-4b27-4a0f-848c-039f4ab77c00.pdf"
+    ),
+)
+def stc(close: ArrayLike, fast: int = 23, slow: int = 50, cycle: int = 10) -> pd.Series:
+    """Schaff Trend Cycle (Doug Schaff).
+
+    The :func:`macd` line put through a stochastic twice, each pass smoothed
+    by half::
+
+        XMAC  = EMA(Close, fast) - EMA(Close, slow)
+        Frac1 = 100 * (XMAC - LL(XMAC, cycle)) / (HH(XMAC, cycle) - LL(XMAC, cycle))
+        PF[t] = PF[t-1] + 0.5 * (Frac1[t] - PF[t-1])
+        Frac2 = 100 * (PF - LL(PF, cycle)) / (HH(PF, cycle) - LL(PF, cycle))
+        STC[t] = STC[t-1] + 0.5 * (Frac2[t] - STC[t-1])
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    fast, slow:
+        EMA windows of the MACD line. ``fast < slow``.
+    cycle:
+        Look-back of both stochastic passes. Must be >= 2.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``STC_{fast}_{slow}_{cycle}``, ranging 0-100; the first
+        ``slow - 1 + 2 * (cycle - 1)`` bars are ``NaN``.
+
+    Notes
+    -----
+    Several published versions differ from one another. This one follows the
+    EasyLanguage source Schaff himself released in February 2008, including
+    its fixed ``0.5`` factor and its rule that a window with no range repeats
+    the previous stochastic instead of resetting it. The one difference is
+    the EMA seed: an SMA of the first window, as everywhere in this library.
+
+    Because each pass is rescaled to its own window, the output spends much
+    of its time pinned near 0 or 100; those plateaus are the design, not
+    saturation error.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 13.0, 12.0, 11.0, 12.0, 15.0, 14.0, 12.0]
+    >>> out = zeonta.stc(close, fast=2, slow=3, cycle=2)
+    >>> [round(value, 4) for value in out.iloc[4:].tolist()]
+    [0.0, 50.0, 75.0, 37.5, 18.75]
+
+    References
+    ----------
+    Schaff, D. (2008). "Releasing the Code to the Schaff Trend Cycle".
+    https://web.archive.org/web/20090418215759/http://mediaserver.fxstreet.com/Reports/99afdb5f-d41d-4a2c-802c-f5d787df886c/ebfbf387-4b27-4a0f-848c-039f4ab77c00.pdf
+    """
+    fast, slow = validate_fast_slow(fast, slow)
+    cycle = validate_length(cycle, "cycle", minimum=2)
+    values = as_array(close, "close")
+
+    macd_line = ema_values(values, fast) - ema_values(values, slow)
+    first_pass = _half_smoothed_stochastic(macd_line, cycle)
+    result = _half_smoothed_stochastic(first_pass, cycle)
+    return wrap_series(result, common_index(close), f"STC_{fast}_{slow}_{cycle}")
+
+
+@indicator(
+    category="oscillators",
+    summary="Double-smoothed RSI minus its own average, drawn as a histogram around zero.",
+    outputs=("DOSC",),
+    reference="https://help.tc2000.com/m/69445/l/755852-derivative-oscillator",
+)
+def derivative_oscillator(
+    close: ArrayLike,
+    length: int = 14,
+    smooth1: int = 5,
+    smooth2: int = 3,
+    signal: int = 9,
+) -> pd.Series:
+    """Derivative Oscillator (Constance Brown).
+
+    ``S = EMA(EMA(RSI(Close, length), smooth1), smooth2)``;
+    ``DOSC = S - SMA(S, signal)`` — the :func:`macd` histogram idea applied
+    to a smoothed :func:`rsi` rather than to price.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        RSI period.
+    smooth1, smooth2:
+        The two successive EMA lengths applied to RSI.
+    signal:
+        SMA length subtracted from the smoothed RSI.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``DOSC_{length}_{smooth1}_{smooth2}_{signal}``, in RSI points,
+        oscillating around zero.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 10.5, 11.5, 12.0, 11.0, 11.5, 13.0, 12.5]
+    >>> out = zeonta.derivative_oscillator(close, length=3, smooth1=2, smooth2=2, signal=2)
+    >>> round(float(out.iloc[-1]), 6)
+    -1.111661
+
+    References
+    ----------
+    https://help.tc2000.com/m/69445/l/755852-derivative-oscillator
+
+    Brown, C. M. (1994). "The Derivative Oscillator: A New Approach to an Old
+    Problem". MTA Journal 42.
+    """
+    length = validate_length(length)
+    smooth1 = validate_length(smooth1, "smooth1")
+    smooth2 = validate_length(smooth2, "smooth2")
+    signal = validate_length(signal, "signal")
+
+    smoothed = ema_values(ema_values(rsi(close, length).to_numpy(), smooth1), smooth2)
+    result = smoothed - rolling_mean(smoothed, signal)
+    return wrap_series(result, common_index(close), f"DOSC_{length}_{smooth1}_{smooth2}_{signal}")
+
+
+@indicator(
+    category="oscillators",
+    summary="Fast stochastic, double-smoothed and squashed into -1..+1 for sharper extremes.",
+    outputs=("PSO",),
+    reference="https://ta-lib.org/functions/pso.html",
+)
+def premier_stochastic(
+    high: ArrayLike,
+    low: ArrayLike,
+    close: ArrayLike,
+    length: int = 8,
+    smooth: int = 5,
+) -> pd.Series:
+    """Premier Stochastic Oscillator (Lee Leibfarth, 2008).
+
+    ::
+
+        K   = 100 * (Close - LL(Low, length)) / (HH(High, length) - LL(Low, length))
+        SS  = EMA(EMA(0.1 * (K - 50), smooth), smooth)
+        PSO = (exp(SS) - 1) / (exp(SS) + 1)
+
+    Parameters
+    ----------
+    high, low, close:
+        Price series of equal length.
+    length:
+        Look-back window of the fast %K.
+    smooth:
+        Length of both EMA passes.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``PSO_{length}_{smooth}``, strictly inside ``(-1, +1)`` — in
+        practice within ±0.987, the transform of ``%K`` pinned at 0 or 100.
+        ±0.9 and ±0.2 are the article's own outer and inner levels.
+
+    Notes
+    -----
+    Leibfarth's listing takes one ``Period`` input (default 25) and smooths
+    by its square root; ``smooth`` here is that EMA length itself, so his
+    default of 25 is ``smooth=5``. A window with no range puts ``%K`` at 50,
+    as in :func:`stoch`.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 13.0, 12.0, 14.0, 17.0]
+    >>> high = [value + 1 for value in close]
+    >>> low = [value - 1 for value in close]
+    >>> out = zeonta.premier_stochastic(high, low, close, length=3, smooth=2)
+    >>> round(float(out.iloc[-1]), 6)
+    0.87166
+
+    References
+    ----------
+    Leibfarth, L. (2008). "Premier Stochastic Oscillator". Technical Analysis
+    of Stocks & Commodities 26(8), 30-36.
+
+    https://ta-lib.org/functions/pso.html
+    """
+    length = validate_length(length)
+    smooth = validate_length(smooth, "smooth")
+
+    percent_k = stoch(high, low, close, length=length, smooth_k=1, smooth_d=1).iloc[:, 0]
+    normalized = 0.1 * (percent_k.to_numpy() - 50.0)
+    smoothed = ema_values(ema_values(normalized, smooth), smooth)
+    # (e^s - 1) / (e^s + 1) is tanh(s / 2), which cannot overflow.
+    result = np.tanh(smoothed / 2.0)
+    return wrap_series(result, common_index(high, low, close), f"PSO_{length}_{smooth}")
+
+
+@indicator(
+    category="oscillators",
+    summary="How far price landed from yesterday's linear-regression forecast, in percent.",
+    outputs=("FOSC",),
+    reference="https://ta-lib.org/functions/fosc.html",
+)
+def forecast_oscillator(close: ArrayLike, length: int = 5) -> pd.Series:
+    """Forecast Oscillator (Tushar Chande).
+
+    ``FOSC[t] = 100 * (Close[t] - TSF[t-1]) / Close[t]``, where ``TSF[t-1]``
+    fits a least-squares line to the ``length`` closes ending at the previous
+    bar and extends it one bar — a forecast of the current close made without
+    seeing it.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Regression window. Must be >= 2.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``FOSC_{length}``; the first ``length`` bars are ``NaN``, and
+        so is any bar whose close is exactly 0.
+
+    Notes
+    -----
+    Some platforms publish a "Chande Forecast Oscillator" that compares the
+    close with the regression value of the window ending on the *same* bar.
+    That variant already contains the close it is judging and is a different,
+    smoother series; this is the forecast form Chande & Kroll and Achelis
+    describe.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> float(zeonta.forecast_oscillator([10.0, 11.0, 12.0, 16.0], length=3).iloc[-1])
+    18.75
+
+    References
+    ----------
+    https://ta-lib.org/functions/fosc.html
+
+    Chande, T. S., Kroll, S. (1994). "The New Technical Trader". Wiley.
+    """
+    length = validate_length(length, minimum=2)
+    values = as_array(close, "close")
+
+    fit = rolling_linreg(values, length)
+    forecast = np.full(values.shape[0], np.nan, dtype="float64")
+    forecast[1:] = (fit.endpoint + fit.slope)[:-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = np.where(values == 0.0, np.nan, 100.0 * (values - forecast) / values)
+    return wrap_series(result, common_index(close), f"FOSC_{length}")
+
+
+@indicator(
+    category="oscillators",
+    summary="RSI built from open-to-close bodies instead of close-to-close changes.",
+    outputs=("IMI",),
+    reference="https://ta-lib.org/functions/imi.html",
+)
+def imi(open: ArrayLike, close: ArrayLike, length: int = 14) -> pd.Series:
+    """Intraday Momentum Index (Tushar Chande).
+
+    ``IMI = 100 * Up / (Up + Down)``, where ``Up`` sums ``Close - Open`` over
+    the window's rising bars and ``Down`` sums ``Open - Close`` over its
+    falling ones. :func:`rsi`'s ratio, but measured inside each bar: an
+    overnight gap contributes nothing.
+
+    Parameters
+    ----------
+    open, close:
+        Price series of equal length.
+    length:
+        Rolling window summed over — a plain sum, not Wilder's smoothing.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``IMI_{length}``, ranging 0-100. A window whose bars all close
+        where they opened reads the neutral ``50``, as in :func:`rsi`.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> open_ = [10.0, 11.0, 12.0, 11.0]
+    >>> close = [11.0, 10.5, 13.0, 11.5]
+    >>> round(float(zeonta.imi(open_, close, length=4).iloc[-1]), 6)
+    83.333333
+
+    References
+    ----------
+    https://ta-lib.org/functions/imi.html
+
+    https://doc.stocksharp.com/en/topics/api/indicators/list_of_indicators/intraday_momentum_index
+    """
+    length = validate_length(length)
+    require_aligned_index(open=open, close=close)
+    open_values = as_array(open, "open")
+    close_values = as_array(close, "close")
+    require_same_length(open=open_values, close=close_values)
+
+    body = close_values - open_values
+    gains = rolling_sum(np.maximum(body, 0.0), length)
+    total = rolling_sum(np.abs(body), length)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = np.where(total == 0.0, 50.0, 100.0 * gains / total)
+    return wrap_series(result, common_index(open, close), f"IMI_{length}")
+
+
+@indicator(
+    category="oscillators",
+    summary="Where the close sits inside its own bar, from 0 (the low) to 1 (the high).",
+    outputs=("IBS",),
+    reference="https://arxiv.org/abs/2306.12434",
+)
+def ibs(high: ArrayLike, low: ArrayLike, close: ArrayLike) -> pd.Series:
+    """Internal Bar Strength.
+
+    ``IBS = (Close - Low) / (High - Low)`` — a one-bar, unsmoothed %K. Low
+    readings have been studied as a short-term mean-reversion signal in
+    equity index ETFs, with 0.2 and 0.8 as the usual thresholds.
+
+    Parameters
+    ----------
+    high, low, close:
+        Price series of equal length.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``IBS``, ranging 0-1. A bar with no range reads the neutral
+        ``0.5``, matching how :func:`stoch` treats a flat window.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> zeonta.ibs([12.0, 12.0, 5.0], [10.0, 10.0, 5.0], [11.5, 10.0, 5.0]).tolist()
+    [0.75, 0.0, 0.5]
+
+    References
+    ----------
+    Pandey, A., Joshi, K. (2023). "Using Internal Bar Strength as a Key
+    Indicator for Trading Country ETFs". https://arxiv.org/abs/2306.12434
+    """
+    require_aligned_index(high=high, low=low, close=close)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    close_values = as_array(close, "close")
+    require_same_length(high=high_values, low=low_values, close=close_values)
+
+    span = high_values - low_values
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = np.where(span == 0.0, 0.5, (close_values - low_values) / span)
+    return wrap_series(result, common_index(high, low, close), "IBS")
+
+
+@indicator(
+    category="oscillators",
+    summary="Correlation of price with a rising line: +1 is a clean uptrend, -1 a clean downtrend.",
+    outputs=("CTI",),
+    reference="https://www.mesasoftware.com/papers/CORRELATION%20AS%20A%20TREND%20INDICATOR.pdf",
+)
+def cti(close: ArrayLike, length: int = 20) -> pd.Series:
+    """Correlation Trend Indicator (John Ehlers, 2020).
+
+    The Pearson correlation between the last ``length`` closes and a straight
+    line rising with time. It ignores how steep the trend is and answers only
+    how *straight* it is.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Correlation window. Must be >= 2.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``CTI_{length}``, ranging -1 to +1.
+
+    Notes
+    -----
+    Ehlers' text calls this a Spearman correlation, but his own code listing
+    computes Pearson's on the raw closes; the code is what is implemented.
+    In a perfectly flat window correlation is undefined. Ehlers' listing then
+    keeps the previous bar's value; this returns ``0`` (no trend), so that a
+    bar's value depends only on its own window.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> round(float(zeonta.cti([1.0, 2.0, 4.0, 3.0], length=4).iloc[-1]), 6)
+    0.8
+
+    References
+    ----------
+    https://www.mesasoftware.com/papers/CORRELATION%20AS%20A%20TREND%20INDICATOR.pdf
+    """
+    length = validate_length(length, minimum=2)
+    values = as_array(close, "close")
+
+    result = np.full(values.shape[0], np.nan, dtype="float64")
+    if values.shape[0] >= length:
+        windows = sliding_window_view(values, length)
+        flat = windows.max(axis=1) == windows.min(axis=1)
+        centered = windows - windows.mean(axis=1, keepdims=True)
+        ramp = np.arange(length, dtype="float64") - (length - 1) / 2.0
+        scale = np.sqrt((centered * centered).sum(axis=1) * (ramp @ ramp))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            correlation = np.clip(centered @ ramp / scale, -1.0, 1.0)
+        result[length - 1 :] = np.where(flat, 0.0, correlation)
+    return wrap_series(result, common_index(close), f"CTI_{length}")
+
+
+@indicator(
+    category="oscillators",
+    summary="Ehlers' whitened, super-smoothed momentum, auto-scaled to swing between -1 and +1.",
+    outputs=("UNIOSC",),
+    reference="https://traders.com/Documentation/FEEDbk_docs/2015/01/TradersTips.html",
+)
+def universal_oscillator(close: ArrayLike, length: int = 20) -> pd.Series:
+    """Universal Oscillator (John Ehlers, 2015).
+
+    Market data has more power at longer wavelengths; a two-bar difference
+    flattens ("whitens") that spectrum, a :func:`~zeonta.super_smoother`
+    removes what is shorter than ``length``, and an automatic gain control
+    rescales the result::
+
+        WN     = (Close - Close[2]) / 2
+        Filt   = c1 * (WN + WN[1]) / 2 + c2 * Filt[1] + c3 * Filt[2]
+        Peak   = max(0.991 * Peak[1], |Filt|)
+        UNIOSC = Filt / Peak
+
+    with the super smoother's own ``c1, c2, c3`` at period ``length``.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Band edge: the shortest wavelength, in bars, let through. Must be
+        >= 2.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``UNIOSC_{length}``, ranging -1 to +1; crossing zero is the
+        signal Ehlers trades. The first ``max(length - 1, 3) + 2`` bars are
+        ``NaN`` while the filter warms up. ``0`` while price has never moved.
+
+    Notes
+    -----
+    The filter and the peak both start from zero, as in Ehlers' code, unlike
+    :func:`~zeonta.super_smoother`, which starts on price. The first readings
+    lean on that start and on a young peak, so they sit near ±1 more often
+    than later ones. A missing bar holds the last value.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [10.0, 11.0, 13.0, 12.0, 11.0, 12.0, 15.0, 14.0, 12.0]
+    >>> out = zeonta.universal_oscillator(close, length=4)
+    >>> [round(value, 4) for value in out.iloc[5:].tolist()]
+    [-0.6069, 0.8436, 1.0, 0.1057]
+
+    References
+    ----------
+    Ehlers, J. F. (2015). "Whiter Is Brighter". Technical Analysis of Stocks
+    & Commodities 33(1).
+
+    https://www.prorealcode.com/prorealtime-indicators/universal-oscillator-john-ehlers/
+    """
+    length = validate_length(length, minimum=2)
+    values = as_array(close, "close")
+
+    a1 = math.exp(-1.414 * math.pi / length)
+    c2 = 2.0 * a1 * math.cos(1.414 * math.pi / length)
+    c3 = -a1 * a1
+    c1 = 1.0 - c2 - c3
+
+    noise = np.zeros(values.shape[0], dtype="float64")
+    noise[2:] = (values[2:] - values[:-2]) / 2.0
+    drive = np.zeros(values.shape[0], dtype="float64")
+    # Bar 3 is the first whose WN[1] exists; earlier bars drive nothing.
+    drive[3:] = c1 * (noise[3:] + noise[2:-1]) / 2.0
+
+    warmup = max(length - 1, 3) + 2
+    outputs = [math.nan] * values.shape[0]
+    f1 = f2 = peak = current = 0.0
+    for i, value in enumerate(drive.tolist()):
+        if math.isfinite(value):
+            filtered = value + c2 * f1 + c3 * f2
+            f2, f1 = f1, filtered
+            peak = max(0.991 * peak, abs(filtered))
+            current = filtered / peak if peak > 0.0 else 0.0
+        if i >= warmup:
+            outputs[i] = current
+    return wrap_series(np.array(outputs, dtype="float64"), common_index(close), f"UNIOSC_{length}")

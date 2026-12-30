@@ -37,12 +37,14 @@ from .statistics import _positive_or_nan, _validate_ddof
 __all__ = [
     "abdi_ranaldo_spread",
     "accbands",
+    "adr",
     "atr",
     "bbands",
     "bipower_variation",
     "chaikin_volatility",
     "corwin_schultz_spread",
     "garman_klass_volatility",
+    "historical_volatility",
     "keltner",
     "mass_index",
     "natr",
@@ -1700,3 +1702,114 @@ def realized_semivariance(close: ArrayLike, length: int = 20) -> pd.DataFrame:
         order=order,
         roles={"positive": order[0], "negative": order[1]},
     )
+
+
+@indicator(
+    category="volatility",
+    summary="Average high-low range, ignoring overnight gaps.",
+    outputs=("ADR",),
+    reference="https://help.tc2000.com/m/69445/l/1993818-average-daily-range-adr",
+)
+def adr(high: ArrayLike, low: ArrayLike, length: int = 14) -> pd.Series:
+    """Average Daily Range.
+
+    ``ADR = SMA(High - Low, length)``. The same question :func:`atr` asks —
+    how much does this usually move in a bar — but from each bar's own range
+    only: a gap from the previous close is deliberately not counted, and the
+    average is a plain one, not Wilder's.
+
+    Parameters
+    ----------
+    high, low:
+        Price series of equal length.
+    length:
+        Averaging window, in bars.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``ADR_{length}``, in price units; the first ``length - 1`` bars
+        are ``NaN``.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> float(zeonta.adr([12.0, 14.0, 13.0], [10.0, 11.0, 12.0], length=3).iloc[-1])
+    2.0
+
+    References
+    ----------
+    https://help.tc2000.com/m/69445/l/1993818-average-daily-range-adr
+    """
+    length = validate_length(length)
+    require_aligned_index(high=high, low=low)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    require_same_length(high=high_values, low=low_values)
+    result = rolling_mean(high_values - low_values, length)
+    return wrap_series(result, common_index(high, low), f"ADR_{length}")
+
+
+@indicator(
+    category="volatility",
+    summary="Annualised close-to-close volatility: the standard deviation of log returns.",
+    outputs=("HV",),
+    reference="https://ta-lib.org/functions/hv.html",
+)
+def historical_volatility(
+    close: ArrayLike, length: int = 20, annualization: Number = 252.0
+) -> pd.Series:
+    """Historical (realised) volatility.
+
+    ``HV = 100 * sqrt(annualization) * stdev(ln(Close / Close[1]), length)``,
+    with the sample standard deviation (``n - 1``) — the close-to-close
+    estimator that option pricing texts quote and that the range-based
+    :func:`parkinson_volatility` family is measured against.
+
+    Parameters
+    ----------
+    close:
+        Closing prices.
+    length:
+        Number of returns in the window. Must be >= 2.
+    annualization:
+        Bars per year: 252 for daily stock bars, 365 for daily crypto bars.
+        ``1`` leaves the per-bar figure.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``HV_{length}``, in percent; the first ``length`` bars are
+        ``NaN``. A non-default ``annualization`` is appended to the name. A
+        non-positive price is treated as missing.
+
+    Notes
+    -----
+    Reported in percent like the rest of this library's volatility
+    estimators; TA-Lib's ``HV`` is the same number as a fraction. Unlike
+    those estimators, this one is annualised by default, because that is
+    the form "historical volatility" is quoted in.
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> close = [100.0, 101.0, 99.0, 102.0]
+    >>> round(float(zeonta.historical_volatility(close, length=3).iloc[-1]), 6)
+    39.837116
+
+    References
+    ----------
+    https://ta-lib.org/functions/hv.html
+
+    Hull, J. C. "Options, Futures, and Other Derivatives", section
+    "Estimating Volatility from Historical Data".
+    """
+    length = validate_length(length, minimum=2)
+    factor = validate_multiplier(annualization, "annualization")
+    values = _positive_or_nan(as_array(close, "close"))
+
+    returns = np.full(values.shape[0], np.nan, dtype="float64")
+    returns[1:] = np.diff(np.log(values))
+    result = 100.0 * np.sqrt(factor) * rolling_std(returns, length, ddof=1)
+    suffix = param_suffix(("annualization", factor, 252.0))
+    return wrap_series(result, common_index(close), f"HV_{length}{suffix}")

@@ -17,13 +17,16 @@ shipped.
 
 **More indicator sources, scanned with the same rigor as always** (see
 [CONTRIBUTING.md#formula-verification-is-not-optional](CONTRIBUTING.md#formula-verification-is-not-optional)) —
-candidates so far have come from pandas-ta-classic's own list and directly
-from academic papers; the next passes look at TA-Lib's non-candlestick
-battery for anything not already covered, and well-documented indicators
-from MQL5/cTrader's own community libraries. Anything without a single,
-unambiguous, cross-checkable formula gets declined and recorded in
-CHANGELOG.md, the same way `STC`, `JMA`, `MAMA` and `Decycler` already are —
-that bar doesn't move just because a new batch is underway.
+candidates so far have come from pandas-ta-classic's own list, directly
+from academic papers, and from TA-Lib's non-candlestick functions, whose
+first 27 shipped in 0.4.0. Still to be evaluated from TA-Lib is its
+Hilbert-transform cycle family (`HT_*`); after that come well-documented
+indicators from MQL5/cTrader's own community libraries. Anything without a
+single, unambiguous, cross-checkable formula gets declined and recorded
+here, the same way `JMA`, `MAMA` and `Decycler` already are — that bar
+doesn't move just because a new batch is underway. It works in both
+directions: `STC` was on that list until its author's own published source
+code turned up, and is now implemented from it.
 
 **Performance and infrastructure:**
 - An optional acceleration path (Numba or Cython, likely a `zeon-ta[speed]`
@@ -69,14 +72,14 @@ by `tests/test_examples.py`" rule the existing ones do.
   OHLCV bars, and that isn't changing to accommodate a handful of
   indicators.
 - **Indicators with no single agreed-on formula across sources** —
-  the standing rule, not a one-time decision. `STC`, `JMA`, `MAMA`,
+  the standing rule, not a one-time decision. `JMA`, `MAMA`,
   `TD Sequential` and `Decycler` are declined for this reason today; the
   same test applies to every future candidate.
 - **KNN / Lorentzian Distance Classifier** and similar machine-learning
   "indicators" popularized on retail charting platforms. These are one
   specific author's implementation choices (feature set, distance metric,
   training window), not a published formula multiple independent sources
-  agree on — the same class of problem as `STC`/`JMA`/`MAMA` above. They
+  agree on — the same class of problem as `JMA`/`MAMA` above. They
   also don't fit this library's stateless, formula-in/values-out contract:
   a trained classifier over a rolling history is a different shape of tool.
 - **Fuzzy-logic oscillators.** Membership functions and rule sets are
@@ -92,14 +95,14 @@ by `tests/test_examples.py`" rule the existing ones do.
   same family of calculation `frama()` already computes internally as its
   `dimen`, but not the same formula as Sevcik/Matulich's. No source treats
   one of these as "the" canonical FDI over the other; declined for the
-  same reason `STC`/`JMA`/`MAMA` are.
+  same reason `JMA`/`MAMA` are.
 - **Singular Spectrum Analysis (SSA).** Embedding a rolling window into a
   trajectory matrix and reconstructing a trend from the leading singular
   components needs two real design choices — the embedding (window) length
   and how many leading components to keep — that the SSA literature treats
   as genuinely open, with no single convention independent
   implementations/tutorials converge on. The same test that declines
-  `STC`/`JMA`/`MAMA` applies here.
+  `JMA`/`MAMA` applies here.
 - **MODWT as a per-bar band decomposition (Maximal Overlap Discrete
   Wavelet Transform).** Not because the transform itself is in doubt:
   `pywt.swt(norm=True, trim_approx=True)` was checked against Percival &
@@ -266,7 +269,7 @@ by `tests/test_examples.py`" rule the existing ones do.
   (peak-finding vs. a center-of-gravity-weighted average over bins at or
   above half the peak power). Two internally inconsistent presentations
   by the method's own author, the same standing problem that already
-  declined `STC`/`JMA`/`Decycler`.
+  declined `JMA`/`Decycler`.
 - **Synchrosqueezed Wavelet Transform (SWT)** (Daubechies, Lu & Wu,
   2011, Applied and Computational Harmonic Analysis). `pywt` has no
   synchrosqueezing support at all — a feature request for it

@@ -28,6 +28,7 @@ from ._core import (
     require_same_length,
     rolling_mean,
     rolling_sum,
+    validate_fast_slow,
     validate_length,
     wrap_frame,
     wrap_series,
@@ -44,10 +45,12 @@ __all__ = [
     "ease_of_movement",
     "force_index",
     "klinger_volume_oscillator",
+    "market_facilitation_index",
     "mfi",
     "nvi",
     "obv",
     "pvi",
+    "pvo",
     "pvt",
     "vwmacd",
     "williams_ad",
@@ -1265,3 +1268,122 @@ def vwmacd(
         order=order,
         roles={"line": order[0], "signal": order[1], "histogram": order[2]},
     )
+
+
+@indicator(
+    category="volume",
+    summary="PPO applied to volume: is participation expanding or drying up?",
+    outputs=("PVO", "PVOs", "PVOh"),
+    reference=(
+        "https://chartschool.stockcharts.com/table-of-contents/"
+        "technical-indicators-and-overlays/technical-indicators/percentage-volume-oscillator-pvo"
+    ),
+)
+def pvo(volume: ArrayLike, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
+    """Percentage Volume Oscillator.
+
+    ``PVO = 100 * (EMA(Volume, fast) - EMA(Volume, slow)) / EMA(Volume, slow)``;
+    ``Signal = EMA(PVO, signal)``; ``Histogram = PVO - Signal`` —
+    :func:`~zeonta.ppo` with volume in place of price.
+
+    Parameters
+    ----------
+    volume:
+        Traded volume. Must not be negative.
+    fast, slow:
+        EMA windows. ``fast < slow``.
+    signal:
+        EMA window of the signal line.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``PVO_{fast}_{slow}_{signal}``, ``PVOs_...`` (signal) and
+        ``PVOh_...`` (histogram), in percent. ``NaN`` while the slow EMA is
+        exactly 0 (no volume at all).
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> out = zeonta.pvo([100.0, 120.0, 90.0, 150.0, 200.0], fast=2, slow=3, signal=2)
+    >>> [round(value, 4) for value in out.iloc[-1].tolist()]
+    [8.6168, 5.4002, 3.2165]
+
+    References
+    ----------
+    https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/technical-indicators/percentage-volume-oscillator-pvo
+    """
+    fast, slow = validate_fast_slow(fast, slow)
+    signal = validate_length(signal, "signal")
+    values = as_array(volume, "volume")
+    require_non_negative(volume=values)
+
+    slow_ema = ema_values(values, slow)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        line = np.where(
+            slow_ema == 0.0, np.nan, 100.0 * (ema_values(values, fast) - slow_ema) / slow_ema
+        )
+    signal_line = ema_values(line, signal)
+
+    suffix = f"{fast}_{slow}_{signal}"
+    order = [f"PVO_{suffix}", f"PVOs_{suffix}", f"PVOh_{suffix}"]
+    return wrap_frame(
+        dict(zip(order, (line, signal_line, line - signal_line), strict=True)),
+        common_index(volume),
+        order=order,
+        roles={"line": order[0], "signal": order[1], "histogram": order[2]},
+    )
+
+
+@indicator(
+    category="volume",
+    summary="Price range covered per unit of volume (Bill Williams' BW MFI).",
+    outputs=("BWMFI",),
+    reference=(
+        "https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/market_facilitation"
+    ),
+)
+def market_facilitation_index(high: ArrayLike, low: ArrayLike, volume: ArrayLike) -> pd.Series:
+    """Market Facilitation Index (Bill Williams).
+
+    ``BWMFI = (High - Low) / Volume`` — how far each unit of volume moved
+    price. Not to be confused with the Money Flow Index, :func:`mfi`.
+
+    Parameters
+    ----------
+    high, low, volume:
+        Series of equal length. Volume must not be negative.
+
+    Returns
+    -------
+    pandas.Series
+        Named ``BWMFI``. ``NaN`` on a bar with no volume, where the ratio is
+        undefined.
+
+    Notes
+    -----
+    The level means nothing on its own and is tiny for a liquid symbol; only
+    its change from the previous bar, read against volume's own change, does.
+    Williams' four states are: both up (green), both down (fade), index up on
+    falling volume (fake), index down on rising volume (squat).
+
+    Examples
+    --------
+    >>> import zeonta
+    >>> zeonta.market_facilitation_index([12.0, 13.0], [10.0, 12.0], [100.0, 200.0]).tolist()
+    [0.02, 0.005]
+
+    References
+    ----------
+    https://www.metatrader5.com/en/terminal/help/indicators/bw_indicators/market_facilitation
+    """
+    require_aligned_index(high=high, low=low, volume=volume)
+    high_values = as_array(high, "high")
+    low_values = as_array(low, "low")
+    volume_values = as_array(volume, "volume")
+    require_same_length(high=high_values, low=low_values, volume=volume_values)
+    require_non_negative(volume=volume_values)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = np.where(volume_values == 0.0, np.nan, (high_values - low_values) / volume_values)
+    return wrap_series(result, common_index(high, low, volume), "BWMFI")

@@ -4054,4 +4054,632 @@ CONTENT: dict[str, Doc] = {
             lambda df: zeonta.cdar(df["close"]).tail(3),
         ],
     },
+    "accelerator_oscillator": {
+        "title": "Accelerator/Decelerator Oscillator (AC)",
+        "formula": "AO = SMA(Median, 5) - SMA(Median, 34); AC = AO - SMA(AO, 5)",
+        "about": (
+            "Bill Williams' argument is that momentum changes before price does, and that the "
+            "speed of momentum changes before momentum does. awesome_oscillator measures the "
+            "first; this subtracts the AO's own 5-bar average to measure the second."
+        ),
+        "reading": (
+            "Above zero, momentum is running ahead of its recent average; below, behind it. "
+            "Williams reads consecutive rising or falling bars rather than the zero crossing "
+            "itself: two rising bars above zero, or three below it, are his buy condition."
+        ),
+        "pitfalls": (
+            "It is a difference of a difference, so it is noisy and flips often in a quiet "
+            "market. Values are in price units and cannot be compared across symbols."
+        ),
+        "example": [
+            lambda df: zeonta.accelerator_oscillator(df["high"], df["low"]).tail(3),
+        ],
+    },
+    "wavetrend": {
+        "title": "WaveTrend Oscillator",
+        "formula": (
+            "AP = (High + Low + Close) / 3; ESA = EMA(AP, 10); D = EMA(|AP - ESA|, 10); CI = "
+            "(AP - ESA) / (0.015 x D); WT1 = EMA(CI, 21); WT2 = SMA(WT1, 4)"
+        ),
+        "about": (
+            "The structure of cci — distance from an average, divided by the average distance — "
+            "rebuilt with exponential averages and then smoothed. The version most charts use "
+            "is LazyBear's 2014 TradingView port, and this follows its formula and defaults."
+        ),
+        "reading": (
+            "WT1 crossing WT2 is the usual trigger, taken more seriously beyond ±60 (or the "
+            "stricter ±53 many scripts draw). Divergence between WT1 and price is read as with "
+            "any oscillator."
+        ),
+        "pitfalls": (
+            "It is unbounded, so a strong trend can hold it beyond ±60 for a long time. The "
+            "levels are convention rather than derived from the formula. When price stops "
+            "moving entirely the reading settles at 0 instead of amplifying floating-point "
+            "residue."
+        ),
+        "example": [
+            lambda df: zeonta.wavetrend(df["high"], df["low"], df["close"]).tail(3),
+        ],
+    },
+    "macdv": {
+        "title": "MACD-V (Volatility Normalised Momentum)",
+        "formula": (
+            "MACDV = (EMA(Close, 12) - EMA(Close, 26)) / ATR(26) x 100; Signal = EMA(MACDV, 9); "
+            "Histogram = MACDV - Signal"
+        ),
+        "about": (
+            "macd is measured in price units, so its values mean something different on every "
+            "symbol and in every volatility regime. ppo fixes the first problem by dividing by "
+            "price; Alex Spiroglou's MACD-V fixes both by dividing by ATR."
+        ),
+        "reading": (
+            "Crossovers work as in macd. Because the scale is now comparable, fixed levels "
+            "become usable: Spiroglou treats ±50 as the edge of a neutral range and ±150 as an "
+            "extreme."
+        ),
+        "pitfalls": (
+            "The slow length sets both the slow EMA and the ATR. Dividing by ATR means a burst "
+            "of volatility alone pulls the line toward zero even if the trend continues. NaN "
+            "when ATR is exactly 0."
+        ),
+        "example": [
+            lambda df: zeonta.macdv(df["high"], df["low"], df["close"]).tail(3),
+        ],
+    },
+    "stc": {
+        "title": "Schaff Trend Cycle (STC)",
+        "formula": (
+            "MACD line -> 10-bar stochastic -> smooth by half -> 10-bar stochastic -> smooth by "
+            "half"
+        ),
+        "about": (
+            "Doug Schaff ran the MACD line through a double-smoothed stochastic to get a trend "
+            "indicator with fixed 0-100 bounds that turns earlier than a MACD crossover. This "
+            "follows the EasyLanguage source he published in 2008, where many ports differ in "
+            "smoothing or in how they treat a window with no range."
+        ),
+        "reading": (
+            "Turning up through 25 is read as the start of an up-leg, turning down through 75 "
+            "as the start of a down-leg. In a persistent trend it sits at 0 or 100, which means "
+            "the trend is still running rather than overbought."
+        ),
+        "pitfalls": (
+            "Each stochastic rescales to its own 10-bar window, so a tiny wobble in the MACD "
+            "line can swing the output across the full range. It tells direction, not strength. "
+            "The default needs 67 bars of warm-up."
+        ),
+        "example": [
+            lambda df: zeonta.stc(df["close"]).tail(3),
+        ],
+    },
+    "derivative_oscillator": {
+        "title": "Derivative Oscillator",
+        "formula": "S = EMA(EMA(RSI(14), 5), 3); DOSC = S - SMA(S, 9)",
+        "about": (
+            "Constance Brown applied the MACD histogram idea to RSI: smooth rsi twice, then "
+            "subtract the result's own average. What is left is how fast smoothed momentum is "
+            "changing."
+        ),
+        "reading": (
+            "Above zero, smoothed RSI is rising relative to its recent average; below, falling. "
+            "Zero crossings and divergences against price are the two usual readings."
+        ),
+        "pitfalls": (
+            "Four stages of smoothing cost responsiveness: 28 bars of warm-up at the defaults "
+            "and a visible lag behind RSI itself. The output is in RSI points and has no fixed "
+            "bounds."
+        ),
+        "example": [
+            lambda df: zeonta.derivative_oscillator(df["close"]).tail(3),
+        ],
+    },
+    "premier_stochastic": {
+        "title": "Premier Stochastic Oscillator (PSO)",
+        "formula": "S = EMA(EMA(0.1 x (%K(8) - 50), 5), 5); PSO = (exp(S) - 1) / (exp(S) + 1)",
+        "about": (
+            "Lee Leibfarth centres a short fast stochastic on zero, smooths it twice, and "
+            "passes it through a sigmoid. Like ift_rsi, the squashing step pushes readings "
+            "toward the extremes and shortens the time spent in between."
+        ),
+        "reading": (
+            "The article uses two pairs of levels: ±0.9 (outer) and ±0.2 (inner). A cross back "
+            "inside the outer level is the early signal, a cross of the inner level the later "
+            "confirmation."
+        ),
+        "pitfalls": (
+            "The sigmoid makes ordinary strong momentum look like an extreme. The published "
+            "code asks for a Period of 25 and smooths by its square root; smooth here is the "
+            "EMA length itself, so 25 there is 5 here."
+        ),
+        "example": [
+            lambda df: zeonta.premier_stochastic(df["high"], df["low"], df["close"]).tail(3),
+        ],
+    },
+    "forecast_oscillator": {
+        "title": "Forecast Oscillator (FOSC)",
+        "formula": (
+            "FOSC = 100 x (Close - TSF[1 bar ago]) / Close, where TSF extends a 5-bar "
+            "regression line one bar ahead"
+        ),
+        "about": (
+            "Fits a straight line to the previous closes, extends it to the current bar, and "
+            "reports how wrong that forecast was as a percentage of price. The forecast never "
+            "sees the bar it is judged against."
+        ),
+        "reading": (
+            "Near zero, price is behaving as its own recent line predicted. Persistently "
+            "positive means price keeps beating the forecast — an accelerating move; a change "
+            "of sign after a long one-sided run warns of a turn."
+        ),
+        "pitfalls": (
+            "With the default 5-bar window it reacts to every wiggle and is usually smoothed or "
+            "used with a longer length. The similarly named Chande Forecast Oscillator on some "
+            "platforms compares price with the same bar's regression value and gives different "
+            "numbers."
+        ),
+        "example": [
+            lambda df: zeonta.forecast_oscillator(df["close"]).tail(3),
+        ],
+    },
+    "imi": {
+        "title": "Intraday Momentum Index (IMI)",
+        "formula": "IMI = 100 x sum(Close - Open on up bars) / sum(|Close - Open|), over 14 bars",
+        "about": (
+            "Tushar Chande's cross between rsi and candlestick analysis: the RSI ratio, "
+            "computed from bar bodies instead of close-to-close changes. It answers whether "
+            "buyers or sellers have been winning after the open."
+        ),
+        "reading": (
+            "Above 70 and below 30 are read as overbought and oversold, as with RSI. It is most "
+            "informative where it disagrees with RSI — for example a rise made entirely of "
+            "opening gaps leaves IMI low."
+        ),
+        "pitfalls": (
+            "It uses plain sums rather than Wilder's smoothing, so one large body jumps in and, "
+            "14 bars later, jumps out. In 24-hour markets with no gaps it carries much the same "
+            "information as RSI."
+        ),
+        "example": [
+            lambda df: zeonta.imi(df["open"], df["close"]).tail(3),
+        ],
+    },
+    "ibs": {
+        "title": "Internal Bar Strength (IBS)",
+        "formula": "IBS = (Close - Low) / (High - Low)",
+        "about": (
+            "The position of the close inside its own bar, and nothing else: no look-back, no "
+            "smoothing. It is the simplest form of a stochastic, and it has been studied mainly "
+            "as a next-day mean-reversion signal on equity index ETFs."
+        ),
+        "reading": (
+            "Below 0.2 the bar closed near its low, above 0.8 near its high. The published "
+            "studies found weak closes followed by better-than-average next-day returns, and "
+            "strong closes by worse."
+        ),
+        "pitfalls": (
+            "One bar is very little evidence, and the documented effect is specific to index "
+            "ETFs on daily bars. Trading it means trading often, so costs decide the result. A "
+            "bar with no range reads 0.5."
+        ),
+        "example": [
+            lambda df: zeonta.ibs(df["high"], df["low"], df["close"]).tail(3),
+        ],
+    },
+    "cti": {
+        "title": "Correlation Trend Indicator (CTI)",
+        "formula": "CTI = Pearson correlation of the last 20 closes with a rising straight line",
+        "about": (
+            "John Ehlers' answer to 'is this a trend?': compare price with the ideal trend, a "
+            "straight line, and report the correlation. Slope does not matter, only how closely "
+            "price follows one direction."
+        ),
+        "reading": (
+            "Near +1 is a clean uptrend, near -1 a clean downtrend, near 0 sideways or "
+            "oscillating. Ehlers suggests matching the length to the intended holding period: "
+            "about 20 bars for a month, 40 to 60 for a quarter."
+        ),
+        "pitfalls": (
+            "A tiny but steady drift scores as highly as a powerful rally, so pair it with a "
+            "measure of size. The lag is about half the length."
+        ),
+        "example": [
+            lambda df: zeonta.cti(df["close"]).tail(3),
+        ],
+    },
+    "universal_oscillator": {
+        "title": "Universal Oscillator",
+        "formula": (
+            "WN = (Close - Close[2]) / 2; Filt = SuperSmoother(WN, 20); Peak = max(0.991 x "
+            "Peak[1], |Filt|); UNIOSC = Filt / Peak"
+        ),
+        "about": (
+            "John Ehlers' 'Whiter Is Brighter' design: whiten the price spectrum with a two-bar "
+            "difference so no wavelength dominates, super-smooth away what is shorter than the "
+            "band edge, and let an automatic gain control scale the result to ±1."
+        ),
+        "reading": (
+            "The zero crossing is the signal in Ehlers' article. The gain control makes "
+            "readings comparable across symbols and over time."
+        ),
+        "pitfalls": (
+            "The scale is relative to a slowly decaying recent peak: after a shock, ordinary "
+            "swings look small for a long time (0.991 per bar halves in about 77 bars). The "
+            "first readings after warm-up are exaggerated because the peak is still young."
+        ),
+        "example": [
+            lambda df: zeonta.universal_oscillator(df["close"]).tail(3),
+        ],
+    },
+    "sinwma": {
+        "title": "Sine Weighted Moving Average",
+        "formula": (
+            "SINWMA = sum(sin(k x pi / (n + 1)) x Close[k]) / sum(sin(k x pi / (n + 1))), k = 1..n"
+        ),
+        "about": (
+            "A symmetric weighted average whose weights follow half a sine wave, rising "
+            "smoothly to the middle of the window and falling again. It is the rounded relative "
+            "of trima's straight-sided triangle."
+        ),
+        "reading": (
+            "Used like any moving average for trend direction and as support or resistance, "
+            "where a smoother line than an SMA of the same length is wanted."
+        ),
+        "pitfalls": (
+            "The newest bar carries almost the least weight, so the line is smooth but not "
+            "quick: its lag is the same (n - 1) / 2 bars as an SMA."
+        ),
+        "example": [
+            lambda df: zeonta.sinwma(df["close"]).tail(3),
+        ],
+    },
+    "ultimate_smoother": {
+        "title": "Ultimate Smoother",
+        "formula": "US = Close - HighPass(Close, n), with a two-pole high-pass filter",
+        "about": (
+            "John Ehlers turns the usual approach around: instead of low-passing price, he "
+            "isolates the fast wiggles with a high-pass filter and subtracts them. The slow "
+            "part that remains passes through with almost no delay."
+        ),
+        "reading": (
+            "Read it as a moving average that stays on top of price in a trend. On a perfectly "
+            "straight line it has exactly zero lag."
+        ),
+        "pitfalls": (
+            "Less lag means less smoothing: it is rougher than super_smoother at the same "
+            "period and overshoots after a sudden jump. The first three bars simply repeat "
+            "price."
+        ),
+        "example": [
+            lambda df: zeonta.ultimate_smoother(df["close"]).tail(3),
+        ],
+    },
+    "ma_envelope": {
+        "title": "Moving Average Envelope",
+        "formula": (
+            "Middle = MA(Close, 20); Upper = Middle x (1 + p/100); Lower = Middle x (1 - p/100)"
+        ),
+        "about": (
+            "The oldest kind of price band: a moving average with a copy shifted up and down by "
+            "a fixed percentage. bbands and keltner replaced the fixed width with one that "
+            "follows volatility."
+        ),
+        "reading": (
+            "A close outside the envelope means price is unusually far from its average — the "
+            "start of a strong move in a trending market, an overextension in a ranging one."
+        ),
+        "pitfalls": (
+            "The width never adapts, so it has to be chosen per symbol and timeframe and "
+            "revisited when volatility changes. The 10% default is far too wide for most "
+            "currencies and too narrow for many small stocks."
+        ),
+        "example": [
+            lambda df: zeonta.ma_envelope(df["close"]).tail(3),
+        ],
+    },
+    "alligator": {
+        "title": "Williams Alligator",
+        "formula": (
+            "Jaw = SMMA(Median, 13) drawn 8 bars ahead; Teeth = SMMA(Median, 8) drawn 5 ahead; "
+            "Lips = SMMA(Median, 5) drawn 3 ahead"
+        ),
+        "about": (
+            "Three smoothed averages of the median price, each displaced to the right so price "
+            "has to move decisively to get clear of them. Bill Williams described the tangle "
+            "and spread of the lines as a sleeping and a feeding alligator."
+        ),
+        "reading": (
+            "Lines intertwined: no trend, stay out. Lips above teeth above jaw with price above "
+            "all three: uptrend; the reverse order: downtrend. The lines closing up again ends "
+            "the trade."
+        ),
+        "pitfalls": (
+            "Displacement adds delay on top of the averages' own lag, so it recognises trends "
+            "late by design. Values are returned where the chart draws them, which only looks "
+            "back; pass zero shifts to compare with TA-Lib's undisplaced output."
+        ),
+        "example": [
+            lambda df: zeonta.alligator(df["high"], df["low"]).tail(3),
+        ],
+    },
+    "gator": {
+        "title": "Gator Oscillator",
+        "formula": (
+            "Upper = |Jaw - Teeth|; Lower = -|Teeth - Lips|, between the displaced Alligator lines"
+        ),
+        "about": (
+            "Turns the spacing of the alligator's three lines into a two-sided histogram, so "
+            "convergence and divergence can be read at a glance instead of being judged from "
+            "three curves."
+        ),
+        "reading": (
+            "Both bars growing: the trend is developing (the Alligator eats). Growing in "
+            "opposite ways: it is waking or getting full. Both shrinking: it is falling asleep."
+        ),
+        "pitfalls": (
+            "It has no direction — the absolute values look the same in an uptrend and a "
+            "downtrend. It inherits all of the Alligator's delay, and its bars are in price "
+            "units."
+        ),
+        "example": [
+            lambda df: zeonta.gator(df["high"], df["low"]).tail(3),
+        ],
+    },
+    "chande_kroll_stop": {
+        "title": "Chande Kroll Stop",
+        "formula": (
+            "HighStop = highest(highest(High, 10) - m x ATR(10), 9); LowStop = "
+            "lowest(lowest(Low, 10) + m x ATR(10), 9)"
+        ),
+        "about": (
+            "A two-stage volatility stop. The first stage is what chandelier_exit computes; the "
+            "second keeps the most protective of the last few stops, so one wide bar does not "
+            "immediately loosen it."
+        ),
+        "reading": (
+            "Price above both lines is read as bullish and below both as bearish; between them "
+            "there is no clear side. The lines crossing marks a possible change of trend."
+        ),
+        "pitfalls": (
+            "Platforms attach the names long stop and short stop to opposite lines, so the "
+            "columns here say how each line is built instead. Check the settings when comparing "
+            "charts: 10/1/9 is the common default, while the book's own are usually reported "
+            "with a multiplier of 3 and a second window of 20."
+        ),
+        "example": [
+            lambda df: zeonta.chande_kroll_stop(df["high"], df["low"], df["close"]).tail(3),
+        ],
+    },
+    "adr": {
+        "title": "Average Daily Range (ADR)",
+        "formula": "ADR = SMA(High - Low, 14)",
+        "about": (
+            "How far a symbol usually travels within one bar. It leaves out the gap from the "
+            "previous close, which is precisely what atr adds."
+        ),
+        "reading": (
+            "Commonly used for intraday planning: if most of the average range is already used "
+            "up, a further move of the same size is less likely. Comparing ADR with ATR shows "
+            "how much of a symbol's volatility happens overnight."
+        ),
+        "pitfalls": (
+            "It understates the risk of holding a position overnight, because gaps are "
+            "excluded; use atr for stops held between sessions. It is in price units, so divide "
+            "by price to compare symbols."
+        ),
+        "example": [
+            lambda df: zeonta.adr(df["high"], df["low"]).tail(3),
+        ],
+    },
+    "historical_volatility": {
+        "title": "Historical Volatility (HV)",
+        "formula": (
+            "HV = 100 x sqrt(252) x stdev(ln(Close / Close[1]), 20), sample standard deviation"
+        ),
+        "about": (
+            "The textbook close-to-close estimate of realised volatility, annualised and in "
+            "percent — the number that gets compared with an option's implied volatility."
+        ),
+        "reading": (
+            "A reading of 20 means that, at the recent pace, a year's returns would have a "
+            "standard deviation of about 20%. Compare it with the symbol's own past or with "
+            "implied volatility rather than with a fixed level."
+        ),
+        "pitfalls": (
+            "It only sees closes; parkinson_volatility and its relatives extract more from the "
+            "same bars. The annualisation factor assumes 252 daily bars a year: pass 365 for "
+            "daily crypto data, or your own bar count for intraday data."
+        ),
+        "example": [
+            lambda df: zeonta.historical_volatility(df["close"]).tail(3),
+        ],
+    },
+    "pvo": {
+        "title": "Percentage Volume Oscillator (PVO)",
+        "formula": (
+            "PVO = 100 x (EMA(Volume, 12) - EMA(Volume, 26)) / EMA(Volume, 26); Signal = "
+            "EMA(PVO, 9); Histogram = PVO - Signal"
+        ),
+        "about": (
+            "ppo computed on volume. It says whether recent participation is above or below its "
+            "longer-term norm, in percent, so it is comparable between a small stock and a "
+            "large one."
+        ),
+        "reading": (
+            "Use it to confirm price: a breakout with PVO rising above zero has participation "
+            "behind it, one with PVO falling does not."
+        ),
+        "pitfalls": (
+            "Volume does not trend the way price does, so crossovers come often and divergences "
+            "mean little. Holidays, index rebalances and expiry days leave marks that have "
+            "nothing to do with the symbol. NaN if there has been no volume at all."
+        ),
+        "example": [
+            lambda df: zeonta.pvo(df["volume"]).tail(3),
+        ],
+    },
+    "market_facilitation_index": {
+        "title": "Market Facilitation Index (BW MFI)",
+        "formula": "BWMFI = (High - Low) / Volume",
+        "about": (
+            "Bill Williams' measure of how easily the market moves: the range covered per unit "
+            "of volume. It shares its initials, and nothing else, with the Money Flow Index "
+            "(mfi)."
+        ),
+        "reading": (
+            "Compare its change with the change in volume. Both up: a move attracting "
+            "participation. Index down while volume rises (Williams' squat): heavy two-way "
+            "trading without progress, often just before a break."
+        ),
+        "pitfalls": (
+            "The absolute level is meaningless and can be extremely small, so format it "
+            "accordingly. Tick volume and exchange volume give different scales. NaN on a bar "
+            "with no volume."
+        ),
+        "example": [
+            lambda df: zeonta.market_facilitation_index(df["high"], df["low"], df["volume"]).tail(
+                3
+            ),
+        ],
+    },
+    "sharpe_ratio": {
+        "title": "Rolling Sharpe Ratio",
+        "formula": (
+            "SHARPE = sqrt(252) x mean(r - rf) / stdev(r - rf), over 20 simple returns, sample "
+            "standard deviation"
+        ),
+        "about": (
+            "Reward per unit of risk over a rolling window. Applied to a price it describes how "
+            "smooth the recent trend was; applied to an equity curve it shows whether a "
+            "strategy's edge is holding up."
+        ),
+        "reading": (
+            "Positive means the window earned more than the risk-free rate. Compare a series "
+            "with itself over time, or strategies over the same dates and the same length."
+        ),
+        "pitfalls": (
+            "Twenty returns give a very noisy estimate: values of ±5 are ordinary at the "
+            "default length. risk_free is per bar, not per year. A window with no variation at "
+            "all is NaN."
+        ),
+        "example": [
+            lambda df: zeonta.sharpe_ratio(df["close"]).tail(3),
+        ],
+    },
+    "sortino_ratio": {
+        "title": "Rolling Sortino Ratio",
+        "formula": (
+            "SORTINO = sqrt(252) x mean(r - mar) / sqrt(mean(min(r - mar, 0)^2)), over 20 "
+            "simple returns"
+        ),
+        "about": (
+            "sharpe_ratio with a narrower idea of risk: only returns below a minimum acceptable "
+            "return count. It stops a strategy from being penalised for occasional large gains."
+        ),
+        "reading": (
+            "Read it like the Sharpe ratio. A Sortino much higher than the Sharpe ratio means "
+            "most of the variation was on the upside."
+        ),
+        "pitfalls": (
+            "With few losing bars in the window the denominator is tiny and the ratio explodes; "
+            "with none it is undefined and returned as NaN. Some tools divide by the number of "
+            "losing bars instead of all bars, which gives different figures."
+        ),
+        "example": [
+            lambda df: zeonta.sortino_ratio(df["close"]).tail(3),
+        ],
+    },
+    "max_drawdown": {
+        "title": "Rolling Maximum Drawdown",
+        "formula": (
+            "MAXDD = 100 x max((peak - Close) / peak) over 14 bars, with the peak restarting in "
+            "each window"
+        ),
+        "about": (
+            "The worst fall a holder could have suffered inside the window, buying at its "
+            "highest point and selling at the lowest point after it. drawdown measures the "
+            "current distance from the all-time high instead."
+        ),
+        "reading": (
+            "Reported as a positive percentage: 12 means a 12% fall. Set the length to the "
+            "whole series to get the single maximum drawdown figure of a performance report."
+        ),
+        "pitfalls": (
+            "Longer windows can only show equal or larger values, so compare only equal "
+            "lengths. A high that has just left the window no longer counts, which can make the "
+            "reading drop suddenly without any recovery."
+        ),
+        "example": [
+            lambda df: zeonta.max_drawdown(df["close"]).tail(3),
+        ],
+    },
+    "median": {
+        "title": "Rolling Median",
+        "formula": (
+            "MEDIAN = middle value of the last 30 closes (mean of the two middle ones when the "
+            "length is even)"
+        ),
+        "about": (
+            "An average that is decided by rank instead of size. Bad ticks and single spikes "
+            "barely move it, which makes it a useful baseline for noisy series and for outlier "
+            "filters together with mad."
+        ),
+        "reading": (
+            "Used like a moving average. A mean well above the median shows that a few large "
+            "values are pulling the average up."
+        ),
+        "pitfalls": (
+            "It moves in steps, and can stay at exactly the same value for several bars while "
+            "price moves. It takes about half a window to notice a level shift."
+        ),
+        "example": [
+            lambda df: zeonta.median(df["close"]).tail(3),
+        ],
+    },
+    "percentile": {
+        "title": "Rolling Percentile",
+        "formula": (
+            "PERCENTILE = value at rank ceil(q / 100 x n) of the sorted last n values (nearest "
+            "rank)"
+        ),
+        "about": (
+            "Returns the level that a chosen share of the recent values did not exceed. It is "
+            "mostly used on other indicators, to replace a fixed threshold with one that adapts "
+            "to the symbol."
+        ),
+        "reading": (
+            "For example, percentile(atr, 100, 90) is the level ATR stayed at or below 90% of "
+            "the time lately; ATR above it marks unusually high volatility."
+        ),
+        "pitfalls": (
+            "There are several percentile definitions. This one always returns an actual value "
+            "from the window, while NumPy and pandas interpolate by default. Extreme "
+            "percentiles of a short window rest on just one or two bars."
+        ),
+        "example": [
+            lambda df: zeonta.percentile(df["close"]).tail(3),
+        ],
+    },
+    "percent_rank": {
+        "title": "Rolling Percent Rank",
+        "formula": (
+            "PERCENTRANK = 100 x (number of the previous n values below the current one) / n"
+        ),
+        "about": (
+            "Puts any series on a 0-100 scale of how high the current reading is compared with "
+            "its own recent past. It is the third component of connors_rsi, available here on "
+            "its own."
+        ),
+        "reading": (
+            "100 means higher than everything in the window, 0 that nothing was lower. Applied "
+            "to ATR or bandwidth it gives the familiar volatility-rank filter."
+        ),
+        "pitfalls": (
+            "Only order counts: a record by a hair and a record by a mile both read 100. Ties "
+            "do not count and the bar is not compared with itself; definitions that differ on "
+            "either point read slightly higher."
+        ),
+        "example": [
+            lambda df: zeonta.percent_rank(df["close"]).tail(3),
+        ],
+    },
 }
